@@ -46,6 +46,12 @@ class CatalogItem:
     words: int
     size: int
     sha256: str
+    # 本地词本 id（与 ECDICT 内置词本同名时共用同一个槽位，避免重复列出）
+    local_id: str = ""
+
+    @property
+    def canonical_id(self) -> str:
+        return self.local_id or self.id
 
     @property
     def url(self) -> str:
@@ -57,31 +63,40 @@ class CatalogItem:
 CATALOG: tuple[CatalogItem, ...] = (
     CatalogItem("online-cet4", "四级词汇（CET-4）", "大学英语四级核心词汇", "四级",
                 "CET4_T.json", 2607, 499501,
-                "733dd9f9c05ed9e3c35fbd65608e4e061e2d34c461723e057513e346562992de"),
+                "733dd9f9c05ed9e3c35fbd65608e4e061e2d34c461723e057513e346562992de",
+                "cet4"),
     CatalogItem("online-cet6", "六级词汇（CET-6）", "大学英语六级核心词汇", "六级",
                 "CET6_T.json", 2345, 481442,
-                "ed5e76b945b7c7bc567a75d44a6eaeda137c767960121057deab52593e245d6e"),
+                "ed5e76b945b7c7bc567a75d44a6eaeda137c767960121057deab52593e245d6e",
+                "cet6"),
     CatalogItem("online-kaoyan", "考研英语核心词汇", "考研英语高频大纲词（2024 版）", "考研",
                 "KaoYan_2024.json", 3731, 786996,
-                "8dbd1f3c96e2543cbb82c66b1f8364a4f2a2c2a71f0019400c5f77e3721a79a6"),
+                "8dbd1f3c96e2543cbb82c66b1f8364a4f2a2c2a71f0019400c5f77e3721a79a6",
+                "kaoyan-core"),
     CatalogItem("online-kaoyan-hongbaoshu", "考研红宝书 2025", "考研英语红宝书 2025 词表", "考研",
                 "2025KaoYanHongBaoShu.json", 6705, 1309181,
-                "84278679aa8034deac028f87d585ca2d5c6ec7f35ccb9ebec07cf2911593662f"),
+                "84278679aa8034deac028f87d585ca2d5c6ec7f35ccb9ebec07cf2911593662f",
+                "kaoyan-hongbaoshu"),
     CatalogItem("online-english2", "考研英语二词汇", "英语二真题高频词与短语", "考研",
                 "English_II.json", 4559, 706296,
-                "add43d00557cf1d587c10f426b284e3381dff3e485a58fe8c62702be129398f9"),
+                "add43d00557cf1d587c10f426b284e3381dff3e485a58fe8c62702be129398f9",
+                "kaoyan-english2"),
     CatalogItem("online-gaokao", "高考 3500 词", "高考英语 3500 核心词汇", "高考",
                 "GaoKao_3500.json", 3893, 680006,
-                "af8604132637fe0143a39d108f80908d95e362f8fe98d46b2442bb08195dbb80"),
+                "af8604132637fe0143a39d108f80908d95e362f8fe98d46b2442bb08195dbb80",
+                "gaokao-3500"),
     CatalogItem("online-ielts", "雅思词汇（IELTS）", "雅思备考核心词汇（DuckCircle）", "雅思",
                 "DuckCircle_IELTS.json", 2644, 545829,
-                "4b59c8991f48fd23bd8e8d2f6516de2652b1394a516f65486d9355948593282d"),
+                "4b59c8991f48fd23bd8e8d2f6516de2652b1394a516f65486d9355948593282d",
+                "ielts"),
     CatalogItem("online-toefl", "托福词汇（TOEFL）", "托福分类核心词汇", "托福",
                 "Categorized_TOEFL_Vocabulary_by_Zhanghongyan.json", 4123, 765638,
-                "acd52e3ef02833b81a3af2ef793c7c820cfeb40b7d3970be4614774437f9eafc"),
+                "acd52e3ef02833b81a3af2ef793c7c820cfeb40b7d3970be4614774437f9eafc",
+                "toefl"),
     CatalogItem("online-gre", "GRE 词汇", "GRE 核心词汇 3", "GRE",
                 "GRE_3_T.json", 6515, 1155002,
-                "728890a7e9e766c2a07c02b9c8ac638274cf04b096e15ed8cd6abc0723366e40"),
+                "728890a7e9e766c2a07c02b9c8ac638274cf04b096e15ed8cd6abc0723366e40",
+                "gre"),
 )
 
 _BY_ID = {item.id: item for item in CATALOG}
@@ -99,17 +114,29 @@ def installed_ids() -> set[str]:
     return {w["id"] for w in vocab.list_wordbooks()}
 
 
+def is_installed(item: CatalogItem) -> bool:
+    """词本是否已经在本机存在（在线下载、ECDICT 构建或用户导入任一来源）。"""
+    installed = installed_ids()
+    return item.canonical_id in installed or item.id in installed
+
+
+def catalog_local_ids() -> set[str]:
+    """在线目录占用的本地词本 id（避免用户导入与目录词本撞 id）。"""
+    return {item.canonical_id for item in CATALOG}
+
+
 def catalog_for_client() -> list[dict]:
     installed = installed_ids()
     return [
         {
             "id": item.id,
+            "local_id": item.canonical_id,
             "name": item.name,
             "description": item.description,
             "category": item.category,
             "words": item.words,
             "size": item.size,
-            "installed": item.id in installed,
+            "installed": item.canonical_id in installed or item.id in installed,
             "source": "qwerty-learner",
             "license": QWERTY_LICENSE,
             "source_url": QWERTY_REPO,
@@ -246,6 +273,9 @@ def download_and_import(item_id: str) -> dict:
     item = get_item(item_id)
     if item is None:
         raise CatalogError("词本不在在线目录中")
+    existing = vocab.get_wordbook(item.canonical_id)
+    if existing and existing.get("kind") != "online":
+        raise CatalogError("该词本已在本机存在（内置或导入词本），请先在词本页删除后再下载")
     data = _download(item)
     try:
         raw = json.loads(data.decode("utf-8-sig"))
@@ -257,7 +287,7 @@ def download_and_import(item_id: str) -> dict:
     if len(entries) < 50:
         raise CatalogError("解析出的词条过少，疑似文件损坏")
     payload = {
-        "id": item.id,
+        "id": item.canonical_id,
         "name": item.name,
         "description": f"{item.description} · 来源 qwerty-learner（GPL-3.0）",
         "entries": entries,
@@ -265,13 +295,14 @@ def download_and_import(item_id: str) -> dict:
         "kind": "online",
     }
     try:
-        vocab.save_payload_file(payload)
+        vocab.save_payload_file(payload, subdir="online")
         result = vocab.load_wordbook(payload, overwrite=True)
     except Exception as exc:
         logging.getLogger("tidelex.online").warning("wordbook import failed: %r", exc)
         raise CatalogError("词本已下载但导入失败，请稍后重试") from exc
     return {
-        "id": item.id,
+        "id": item.canonical_id,
+        "catalog_id": item.id,
         "name": item.name,
         "inserted": result.get("inserted", 0),
         "updated": result.get("updated", 0),

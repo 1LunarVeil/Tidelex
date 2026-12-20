@@ -38,29 +38,35 @@ def get_wordbook(wordbook_id: str) -> dict | None:
     return dict(row) if row else None
 
 
-def delete_wordbook(wordbook_id: str) -> None:
-    """删除导入 / 在线下载的词本。内置词本（ECDICT 构建产物）不允许删，防误删。"""
-    wb_dir = config.WORDBOOK_DIR
-    builtin_ids: set[str] = set()
-    if wb_dir.exists():
-        for p in wb_dir.glob("*.json"):
-            try:
-                payload = json.loads(p.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                builtin_ids.add(p.stem)
-                continue
-            if payload.get("kind") != "online":
-                builtin_ids.add(payload.get("id", p.stem))
-    if wordbook_id in builtin_ids:
-        raise ValueError("内置词本不能删除，可以改用其他词本")
+def delete_wordbook(wordbook_id: str) -> dict:
+    """删除本地词本（内置/在线/导入均可）。
+
+    删除后该词本不再出现在本地列表；如果它对应在线目录中的词本，
+    在线词本区会重新出现下载入口。词条本身保留在 words 表，重复导入不丢历史卡片。
+    """
     wb = get_wordbook(wordbook_id)
     if not wb:
         raise KeyError("词本不存在")
     with db.get_db() as conn:
         conn.execute("DELETE FROM wordbooks WHERE id = ?", (wordbook_id,))
-    p = _safe_wordbook_path(wordbook_id)
-    if p is not None and p.exists():
-        p.unlink()
+    # ECDICT 构建模板保留在磁盘上，方便用户以后重新构建/导入；在线与用户导入的副本删除
+    if wb.get("kind") != "builtin":
+        p = _safe_wordbook_path(wordbook_id)
+        if p is not None and p.exists():
+            p.unlink()
+    if valid_wordbook_id(wordbook_id):
+        online_file = config.WORDBOOK_DIR / "online" / f"{wordbook_id}.json"
+        try:
+            online_file.resolve().relative_to((config.WORDBOOK_DIR / "online").resolve())
+            if online_file.exists():
+                online_file.unlink()
+        except OSError:
+            pass
+    active = db.get_setting("active_wordbook", "")
+    if active == wordbook_id:
+        remaining = list_wordbooks()
+        db.set_setting("active_wordbook", remaining[0]["id"] if remaining else "")
+    return {"deleted": wordbook_id, "active_wordbook": db.get_setting("active_wordbook", "")}
 
 
 def load_wordbook(payload: dict, overwrite: bool = True) -> dict:
@@ -82,6 +88,7 @@ def load_wordbook(payload: dict, overwrite: bool = True) -> dict:
                ON CONFLICT(id) DO UPDATE SET
                  name = excluded.name,
                  description = excluded.description,
+                 kind = excluded.kind,
                  source = excluded.source""",
             (
                 wb_id,
@@ -439,9 +446,13 @@ def _safe_wordbook_path(wordbook_id: str) -> Path | None:
     return candidate
 
 
-def save_payload_file(payload: dict) -> Path:
+def save_payload_file(payload: dict, subdir: str = "") -> Path:
     """原子写入词本 JSON（先写临时文件再替换），失败不留半截文件。"""
     wb_dir = config.WORDBOOK_DIR
+    if subdir:
+        if subdir != "online":
+            raise ValueError("非法词本目录")
+        wb_dir = wb_dir / subdir
     wb_dir.mkdir(parents=True, exist_ok=True)
     raw_id = str(payload.get("id") or "wordbook")
     if not valid_wordbook_id(raw_id):

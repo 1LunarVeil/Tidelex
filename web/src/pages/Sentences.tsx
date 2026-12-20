@@ -169,10 +169,12 @@ function PracticeTab({
   }, [busy])
 
   const item = queue[index]
+  const onContextRef = useRef(onContext)
+  onContextRef.current = onContext
 
   useEffect(() => {
-    onContext?.(item?.en || '')
-  }, [item, onContext])
+    onContextRef.current?.(item?.en || '')
+  }, [item])
 
   const submit = async () => {
     if (!item?.id || !answer.trim() || busy) return
@@ -214,7 +216,23 @@ function PracticeTab({
       <div className="card">
         <div className="empty">
           <div className="big">句库里还没有句子</div>
-          <div>去「导入」页粘贴一段真题原文，会自动切成长难句。</div>
+          <div>去「导入」页粘贴一段真题原文，会自动切成长难句；也可以先加载内置示例句。</div>
+          <div style={{ marginTop: 12 }}>
+            <button
+              className="btn pri"
+              onClick={async () => {
+                try {
+                  const r = await api.importSampleSentences()
+                  onDone(r.inserted > 0 ? `已加载 ${r.inserted} 句示例长难句。` : '示例句已在句库中。')
+                  load()
+                } catch (e) {
+                  onErr(e instanceof Error ? e.message : '加载失败')
+                }
+              }}
+            >
+              加载示例长难句
+            </button>
+          </div>
         </div>
       </div>
     )
@@ -447,6 +465,32 @@ function LibraryTab({
   const [busy, setBusy] = useState(false)
   const [explain, setExplain] = useState<{ id: number; text: string; engine?: string } | null>(null)
   const [localHint, setLocalHint] = useState<{ id: number; text: string } | null>(null)
+  const [editing, setEditing] = useState<number | null>(null)
+  const [editZh, setEditZh] = useState('')
+  const [editNotes, setEditNotes] = useState('')
+
+  const startEdit = (s: Sentence) => {
+    if (!s.id) return
+    setEditing(s.id)
+    setEditZh(s.zh || '')
+    setEditNotes(s.notes || '')
+  }
+
+  const saveEdit = async (id: number) => {
+    setBusy(true)
+    setErr('')
+    try {
+      await api.patchSentence(id, { zh: editZh.trim(), notes: editNotes.trim() })
+      setEditing(null)
+      await load()
+      onChanged()
+      setMsg('译文/笔记已保存。')
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '保存失败')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -612,15 +656,51 @@ function LibraryTab({
               </div>
 
               <div style={{ fontSize: 14.5, lineHeight: 1.7, marginBottom: 5 }}>{s.en}</div>
-              {s.zh && (
-                <div style={{ fontSize: 13, color: 'var(--ink-3)', lineHeight: 1.7 }}>
-                  {s.zh}
-                  {s.zh_engine?.startsWith('ai:') && (
-                    <span style={{ fontSize: 10.5, color: 'var(--muted)', marginLeft: 6 }}>
-                      （AI 译）
-                    </span>
-                  )}
+              {editing === s.id ? (
+                <div style={{ marginTop: 8 }}>
+                  <div className="field">
+                    <label>参考译文</label>
+                    <textarea
+                      rows={2}
+                      value={editZh}
+                      onChange={(e) => setEditZh(e.target.value)}
+                      placeholder="填写中文译文后，这句就能做中译英练习"
+                    />
+                  </div>
+                  <div className="field">
+                    <label>结构笔记（可选）</label>
+                    <textarea
+                      rows={2}
+                      value={editNotes}
+                      onChange={(e) => setEditNotes(e.target.value)}
+                      placeholder="主谓宾、从句类型、翻译要点…"
+                    />
+                  </div>
+                  <div className="row">
+                    <button className="btn sm pri" disabled={busy} onClick={() => s.id && saveEdit(s.id)}>
+                      保存
+                    </button>
+                    <button className="btn sm" disabled={busy} onClick={() => setEditing(null)}>
+                      取消
+                    </button>
+                  </div>
                 </div>
+              ) : (
+                <>
+                  {s.zh && (
+                    <div style={{ fontSize: 13, color: 'var(--ink-3)', lineHeight: 1.7 }}>
+                      {s.zh}
+                      {s.zh_engine?.startsWith('ai:') && (
+                        <span style={{ fontSize: 10.5, color: 'var(--muted)', marginLeft: 6 }}>
+                          （AI 译）
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {s.notes && (
+                    <div className="note" style={{ marginTop: 4, whiteSpace: 'pre-wrap' }}>笔记：{s.notes}</div>
+                  )}
+                </>
               )}
 
               <div style={{ display: 'flex', gap: 5, marginTop: 7, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -630,6 +710,9 @@ function LibraryTab({
                 </button>
                 <button className="btn sm" disabled={busy} onClick={() => doExplain(s)}>讲结构</button>
                 <button className="btn sm" onClick={() => toggleLocalHint(s)}>结构提示</button>
+                <button className="btn sm" onClick={() => startEdit(s)}>
+                  {s.zh ? '改译文/笔记' : '补译文'}
+                </button>
                 <button className="btn sm ghost" onClick={() => doDelete(s)}>删除</button>
               </div>
 
@@ -697,7 +780,8 @@ function ImportTab({
     <div className="card">
       <div className="card-title">粘贴真题原文</div>
       <div className="note" style={{ marginBottom: 10 }}>
-        粘贴整段阅读或翻译原文，会自动切句并按「最少词数」过滤短句。
+        句库来源：① 粘贴真题阅读/翻译原文，自动切句并按「最少词数」过滤短句；
+        ② 翻译页点「存入句库」保存单句；③ 首次使用可加载内置示例句（自编，非真题原文）。
       </div>
 
       <div className="row" style={{ marginBottom: 10 }}>
@@ -730,14 +814,35 @@ function ImportTab({
         style={{ lineHeight: 1.8 }}
       />
 
-      <button
-        className="btn pri block"
-        style={{ marginTop: 10 }}
-        disabled={busy || text.trim().length < 20}
-        onClick={doImport}
-      >
-        {busy ? <><span className="spin" />导入中</> : '切句并导入'}
-      </button>
+      <div className="row" style={{ marginTop: 10 }}>
+        <button
+          className="btn pri"
+          style={{ flex: 2 }}
+          disabled={busy || text.trim().length < 20}
+          onClick={doImport}
+        >
+          {busy ? <><span className="spin" />导入中</> : '切句并导入'}
+        </button>
+        <button
+          className="btn"
+          style={{ flex: 1 }}
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true)
+            setErr('')
+            try {
+              const r = await api.importSampleSentences()
+              onDone(r.inserted > 0 ? `已加载 ${r.inserted} 句示例长难句。` : '示例句已在句库中。')
+            } catch (e) {
+              setErr(e instanceof Error ? e.message : '加载失败')
+            } finally {
+              setBusy(false)
+            }
+          }}
+        >
+          加载示例句
+        </button>
+      </div>
 
       <div className="note" style={{ marginTop: 10 }}>
         导入后可在「句库」页补充译文；有译文即可练习中译英。

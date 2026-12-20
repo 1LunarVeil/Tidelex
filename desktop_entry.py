@@ -385,12 +385,18 @@ def _run_webview(url: str, handle: WindowHandle) -> bool:
         return True
     except Exception as exc:
         log.exception("pywebview 启动失败：%s", exc)
-        print(f"[窗口] pywebview 启动失败：{exc}")
+        try:
+            print(f"[窗口] pywebview 启动失败：{exc}")
+        except Exception:
+            pass
         return False
 
 
 def _show_message(title: str, text: str) -> None:
-    print(f"[{title}] {text}")
+    try:
+        print(f"[{title}] {text}")
+    except Exception:
+        pass
     if sys.platform == "win32" and os.environ.get("ET_NO_DIALOG") != "1":
         try:
             ctypes.windll.user32.MessageBoxW(0, text, title, 0x40)

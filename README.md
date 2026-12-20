@@ -11,35 +11,39 @@
 ## 功能
 
 - **今日 / 练习**：到期复习 + 新词三连（认词 → 拼写 → 释义回忆），客观判分（编辑距离、词形变化、义项覆盖），FSRS 调度。
-- **智能每日计划**：按考试日期、剩余词量、到期量、最近正确率与每日可用分钟生成任务卡。
+- **每日计划**：可手动制定每天新词/复习上限、可用时长与学习重点；也可按考试日期、剩余词量、到期量、最近正确率与每日可用分钟自动生成任务卡，支持签到反馈生成调整建议（确认后生效、可撤销）。
 - **反馈驱动的计划调整**：填写今日状态/可用时间/备注，AI（或规则引擎）给出调整建议，展示前后对比与理由，**确认后生效、可一键撤销**，每日限次防止抖动。
 - **错题本**：自动聚合错词、不熟词、漏义项、低分句；专项重练；AI 或规则生成 3 道同类题。
-- **词库**：在线词本目录（四六级 / 考研 / 高考 / 雅思 / 托福 / GRE，一键下载并校验 SHA-256）；粘贴/上传 txt、csv、xlsx、json；或下载 ECDICT（MIT）本地构建；词本不随包分发。
-- **长难句**：粘贴真题原文自动切句、难度分级、去重、收藏、参考译文、批量补译文、结构讲解（无 AI 时给本地连接词/从句信号）。
+- **词库**：在线词本目录（四六级 / 考研 / 高考 / 雅思 / 托福 / GRE，一键下载并校验 SHA-256）；下载后进入本地词本并从在线列表移除，删除本地词本后重新出现下载入口；支持粘贴/上传 txt、csv、xlsx、json；或下载 ECDICT（MIT）本地构建；词本不随包分发。
+- **长难句**：粘贴真题原文自动切句，或从翻译页存入单句，亦可一键加载内置示例句；支持难度分级、去重、收藏、编辑译文/笔记、批量补译文、结构讲解（无 AI 时给本地连接词/从句信号）。
 - **翻译**：中英互译；AI 四维评分（忠实/通顺/语法/用词）与逐处错误；无 AI 时给规则参考分（标注仅作参考）。
 - **朗读与听写**：默认 Windows 离线系统语音（SAPI，无需联网）；听写模式听音写词；拼写题不自动朗读避免泄露答案。
 - **AI 助教**：常驻右侧第三栏（可作为网格列收起/展开，不遮挡页面），全局随当前页面更新上下文；支持「和 AI 聊聊计划」。
 - **在线词本**：词库页「在线词本」内置四级/六级/考研/高考/雅思/托福/GRE 目录，一键下载（已锁定上游 commit，文件大小与 SHA-256 已核对）；下载后保存在本机，离线可用。
-- **复盘**：14 天热力图、分题型正确率、瓶颈诊断、规则版/AI 版周报、Markdown 导出、Markdown 备份恢复。
+- **复盘**：今日作答/时长、14 天热力图、分题型正确率、翻译批改统计、真题/套卷成绩与错因记录、瓶颈诊断、规则版/AI 版周报、Markdown 导出、Markdown 备份恢复。
 - **设置**：本地模型 / 云端与 API 网关分栏管理、模板、模型读取与切换、角色分工（五个角色可各选端点与模型）、预算与用量、自定义 CA、日志、朗读、节奏、备份、内置使用教程。
 
 ## 下载与运行
 
-### 方式一：直接使用构建产物（Windows 10/11，无需 Python/Node）
+### 方式一：直接安装（Windows 10/11 x64，推荐）
 
-1. 下载并解压 `Tidelex-windows.zip`（onedir 目录，不建议只拷走 exe）。
-2. 双击 `Tidelex\Tidelex.exe`。
-3. 运行 `scripts\create_shortcut.ps1` 可生成桌面快捷方式：
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts\create_shortcut.ps1
-   ```
-   也可以手动右键 exe → 发送到 → 桌面快捷方式。
+1. 从 Release 下载 `Tidelex-Setup-0.1.0-alpha.1-x64.exe` 并双击运行。
+2. 安装到当前用户目录 `%LOCALAPPDATA%\Programs\Tidelex`，**不需要管理员权限**；会自动创建开始菜单与桌面快捷方式。
+3. 卸载入口在 Windows「设置 → 应用」中；卸载时默认保留个人学习数据。
 4. 首次启动为空词库：可在「词库」页的「在线词本」一键下载四级 / 六级 / 考研 / 高考 / 雅思 / 托福 / GRE 词本（联网，校验 SHA-256）；也可以「导入词表」或「下载 ECDICT 并构建词本（MIT）」（约 200MB）。
-5. 未签名 exe 首次运行时 Windows 可能弹出 SmartScreen：点「更多信息 → 仍要运行」。
+5. 未签名安装器/程序首次运行时 Windows 可能弹出 SmartScreen：点「更多信息 → 仍要运行」。
    程序仅监听 `127.0.0.1` 的随机端口，如防火墙弹窗可拒绝公网访问，不影响本机使用。
-6. 数据保存在 `%LOCALAPPDATA%\Tidelex`（可用环境变量 `ET_HOME` 覆盖），换机时通过「设置 → 数据与备份」迁移。
+6. 数据保存在 `%LOCALAPPDATA%\Tidelex`（可用环境变量 `ET_HOME` 覆盖），升级、重装、卸载（默认）均不会丢失，换机时通过「设置 → 数据与备份」迁移。
 
-> 移动安装目录后请重新运行 `create_shortcut.ps1`，否则旧快捷方式会指向失效路径。
+> 便携 ZIP 为备选方案，适合无安装权限环境；请完整解压后再运行，不要只拷走 exe。
+
+### 方式二：便携 ZIP（免安装）
+
+1. 下载并解压 `Tidelex-Portable-0.1.0-alpha.1-x64.zip` 到任意文件夹。
+2. 双击 `Tidelex\Tidelex.exe`。
+3. 运行 `scripts\create_shortcut.ps1` 可生成桌面快捷方式（或手动右键 exe → 发送到 → 桌面快捷方式）。
+
+每个 Release 同时提供 `SHA256SUMS.txt`，可在 PowerShell 中用 `Get-FileHash <文件> -Algorithm SHA256` 核对。
 
 ### 方式二：从源码运行
 
@@ -65,10 +69,15 @@ cd web && npm run dev   # 代理 /api 到 8765
 ```bash
 .venv/Scripts/pip install -r requirements-dev.txt
 .venv/Scripts/python scripts/build_desktop.py
-# 产物：dist/Tidelex/Tidelex.exe
+# 产物：
+#   dist/Tidelex/Tidelex.exe
+#   dist/installer/Tidelex-Setup-<version>-x64.exe
+#   dist/Tidelex-Portable-<version>-x64.zip
+#   dist/SHA256SUMS.txt
 ```
 
-`scripts/build_desktop.py` 会依次生成图标（从 `logo.png`）、构建前端、运行 PyInstaller（配置见 `Tidelex.spec`）。
+`scripts/build_desktop.py` 会依次生成图标（从 `logo.png`）、构建前端、运行 PyInstaller（配置见 `Tidelex.spec`），再调用 Inno Setup 生成安装器并打包便携 ZIP。
+生成安装器需要安装 [Inno Setup 6](https://jrsoftware.org/isdl.php)（或用 `ET_ISCC` 指向 `ISCC.exe`）；没有 Inno Setup 时可加 `--no-installer` 只生成 exe 与便携包。
 
 ## 首次启动与词库
 

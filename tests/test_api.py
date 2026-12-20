@@ -227,26 +227,73 @@ class TestWordbooks:
         assert len(r.json()["items"]) >= 1
 
     def test_delete_builtin_refused(self, client, tmp_path):
-        # 造一个"已构建的内置词本"文件：普通导入不能覆盖这个 id，直接写库后删除仍应被拒绝
+        # 普通导入不能覆盖内置/在线保留 id；本地内置词本可删除，但磁盘模板保留、在线词本重新出现下载入口
         from app.core import vocab
 
         wb_dir = tmp_path / "wordbooks"
         wb_dir.mkdir(exist_ok=True)
-        (wb_dir / "kaoyan-5500.json").write_text(
-            json.dumps({"id": "kaoyan-5500", "name": "考研", "entries": []}),
-            encoding="utf-8",
-        )
+        template = {"id": "kaoyan-5500", "name": "考研", "kind": "builtin", "entries": [
+            {"headword": "word000", "trans": ["v. 释义0"]},
+        ]}
+        (wb_dir / "kaoyan-5500.json").write_text(json.dumps(template), encoding="utf-8")
         r = client.post("/api/wordbooks", json={
             "id": "kaoyan-5500", "name": "试图覆盖内置",
             "entries": [{"headword": "word000", "trans": ["v. 释义0"]}],
         })
         assert r.status_code == 409
-        vocab.load_wordbook({
-            "id": "kaoyan-5500", "name": "考研", "kind": "builtin",
+        r = client.post("/api/wordbooks", json={
+            "id": "cet4", "name": "试图覆盖在线",
             "entries": [{"headword": "word000", "trans": ["v. 释义0"]}],
         })
+        assert r.status_code == 409
+        vocab.load_wordbook(template)
         r = client.delete("/api/wordbooks/kaoyan-5500")
-        assert r.status_code == 400
+        assert r.status_code == 200
+        assert r.json()["deleted"] == "kaoyan-5500"
+        # 内置模板保留在磁盘上，可重新导入；在线槽位 release 后重新可下载
+        assert (wb_dir / "kaoyan-5500.json").exists()
+        assert client.get("/api/wordbooks").json()["items"] == []
+
+    def test_delete_active_online_wordbook_restores_download(self, client):
+        from app.core import online_wordbooks as ow
+
+        # 模拟在线词本已安装（不经网络，直接写库与本地文件）
+        wb = {"id": "cet4", "name": "四级词汇（CET-4）", "kind": "online", "source": "qwerty-learner",
+              "entries": [{"headword": "abandon", "trans": ["v. 放弃"]},
+                          {"headword": "ability", "trans": ["n. 能力"]}]}
+        client.post("/api/wordbooks", json={
+            "id": "user-tmp", "name": "临时", "entries": [{"headword": "temp", "trans": ["n. 临时"]}],
+        })
+        from app.core import vocab
+        vocab.load_wordbook(wb)
+        vocab.save_payload_file(wb, subdir="online")
+        client.post("/api/settings", json={"values": {"active_wordbook": "cet4"}})
+        cat = {x["id"]: x for x in client.get("/api/wordbooks/online").json()["items"]}
+        assert cat["online-cet4"]["installed"] is True
+        assert cat["online-cet4"]["local_id"] == "cet4"
+        r = client.delete("/api/wordbooks/cet4")
+        assert r.status_code == 200
+        assert r.json()["active_wordbook"] == "user-tmp"
+        assert not (Path(vocab.config.WORDBOOK_DIR) / "online" / "cet4.json").exists()
+        cat = {x["id"]: x for x in client.get("/api/wordbooks/online").json()["items"]}
+        assert cat["online-cet4"]["installed"] is False
+
+    def test_builtin_list_hides_imported_and_online_shared(self, client, tmp_path):
+        wb_dir = tmp_path / "wordbooks"
+        wb_dir.mkdir(exist_ok=True)
+        for wid, name, kind in (("cet4", "四级", "builtin"), ("kaoyan-senses", "熟词僻义", "builtin")):
+            (wb_dir / f"{wid}.json").write_text(json.dumps({
+                "id": wid, "name": name, "kind": kind, "entries": [{"headword": "a", "trans": ["x"]}],
+            }), encoding="utf-8")
+        items = client.get("/api/wordbooks/builtin").json()["items"]
+        # cet4 与在线词本共用槽位，不重复列入内置；kaoyan-senses 可导入
+        assert [x["id"] for x in items] == ["kaoyan-senses"]
+        r = client.post("/api/wordbooks/builtin/load?only=cet4")
+        assert r.json()["loaded"][0]["error"]
+        r = client.post("/api/wordbooks/builtin/load?only=kaoyan-senses")
+        assert r.json()["loaded"][0]["total"] == 1
+        # 导入后不再在内置列表出现
+        assert client.get("/api/wordbooks/builtin").json()["items"] == []
 
     def test_export_roundtrip(self, client):
         seed(client, 2, "export-test")

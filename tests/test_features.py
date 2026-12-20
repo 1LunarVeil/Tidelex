@@ -282,6 +282,105 @@ class TestPlanAdjust:
             assert plan["tasks"] and plan["total_minutes"] >= 0
             assert "available_minutes" in plan
 
+    def test_manual_plan_settings_and_queue_focus(self, tmp_path, monkeypatch):
+        c = _client(tmp_path, monkeypatch)
+        with c:
+            seed(c, 10)
+            r = c.put("/api/plan/settings", json={
+                "new_per_day": 7, "review_per_day": 40, "daily_minutes": 35,
+                "focus": "dictation", "pause_new": False,
+            })
+            assert r.status_code == 200, r.text
+            plan = r.json()
+            assert plan["available_minutes"] == 35 and plan["new_per_day"] == 7
+            assert plan["focus"] == "dictation"
+            assert plan["total_minutes"] <= 35 or plan["tasks"][0]["count"] == 0
+            s = c.get("/api/settings").json()
+            assert s["new_per_day"] == "7" and s["plan_focus"] == "dictation"
+            # 只影响当前队列的 focus 覆盖
+            q = c.get("/api/queue?mode=mixed&focus=dictation").json()
+            assert any(i["mode"] == "dictation" for i in q["items"])
+            # 手动保存不占用 AI 签到调整次数，且可在当天多次修改
+            for _ in range(3):
+                assert c.put("/api/plan/settings", json={
+                    "new_per_day": 5, "review_per_day": 20, "daily_minutes": 20,
+                    "focus": "review", "pause_new": True,
+                }).status_code == 200
+            # 非法参数 422
+            bad = c.put("/api/plan/settings", json={
+                "new_per_day": 999, "review_per_day": 20, "daily_minutes": 20,
+                "focus": "review", "pause_new": False,
+            })
+            assert bad.status_code == 422
+
+    def test_duplicate_attempts_not_written_for_answer(self, tmp_path, monkeypatch):
+        from app.core import db as dbmod
+        c = _client(tmp_path, monkeypatch)
+        with c:
+            seed(c, 2)
+            q = c.get("/api/queue").json()["items"]
+            item = next(i for i in q if i["mode"] == "recall")
+            r = c.post("/api/answer", json={
+                "wordbook_id": "kaoyan-5500", "word_id": item["word_id"],
+                "mode": "recall", "answer": "释义0", "elapsed_ms": 1000,
+            })
+            assert r.status_code == 200
+            with dbmod.get_db() as conn:
+                n = conn.execute("SELECT COUNT(*) AS n FROM attempts WHERE kind='recall'").fetchone()["n"]
+            assert n == 1
+
+    def test_sentence_samples_and_translation_stats(self, tmp_path, monkeypatch):
+        from app.core import db as dbmod
+        c = _client(tmp_path, monkeypatch)
+        with c:
+            with dbmod.get_db() as conn:
+                conn.execute("UPDATE providers SET enabled = 0")
+            r = c.post("/api/sentences/samples")
+            assert r.status_code == 200 and r.json()["inserted"] >= 5
+            again = c.post("/api/sentences/samples").json()
+            assert again["inserted"] == 0 and again["skipped"] >= 5
+            # 中文译文句型只导入英文，zh2en 不可用；en2zh 可用
+            g = c.post("/api/translate/grade", json={
+                "source": "This is a test sentence for translation statistics.",
+                "answer": "这是一个用于翻译统计的测试句子。",
+                "direction": "en2zh", "persist": True,
+            })
+            assert g.status_code == 200
+            st = c.get("/api/stats").json()
+            assert st["translation"]["total"] == 1
+            assert st["translation"]["rule_count"] == 1
+            assert st["overview"]["today"]["minutes"] >= 0
+            rep = c.get("/api/report").json()
+            assert rep["data"]["长难句"]["总句数"] >= 5
+            assert "翻译批改" in rep["data"]
+            assert st["diagnosis"]["advice"]
+
+    def test_exam_record_flow_updates_stats_and_report(self, tmp_path, monkeypatch):
+        c = _client(tmp_path, monkeypatch)
+        with c:
+            r = c.post("/api/exams", json={
+                "qtype": "阅读理解", "total": 20, "correct": 8,
+                "causes": ["词汇不认识", "长难句没读懂"], "note": "错在定位",
+                "paper": "2024 英一 Text1", "exam_date": "2026-12-20",
+            })
+            assert r.status_code == 200
+            st = c.get("/api/stats").json()
+            assert st["exams"]["sessions"] == 1
+            assert st["exams"]["by_type"][0]["accuracy"] == 40.0
+            assert st["exams"]["recent"][0]["paper"] == "2024 英一 Text1"
+            assert st["error_tags"][0]["tag"] in ("词汇不认识", "长难句没读懂")
+            assert any("真题" in a for a in st["diagnosis"]["advice"])
+            rep = c.get("/api/report").json()
+            assert rep["data"]["真卷成绩"][0]["accuracy"] == 40.0
+            # 非法日期和越界数字拒绝
+            assert c.post("/api/exams", json={
+                "qtype": "阅读", "total": 10, "correct": 11, "causes": [], "note": "", "paper": "",
+            }).status_code == 400
+            assert c.post("/api/exams", json={
+                "qtype": "阅读", "total": 10, "correct": 5, "causes": [], "note": "", "paper": "",
+                "exam_date": "2026/12/20",
+            }).status_code == 400
+
 
 class TestAiFallbackAndRules:
     def test_hint_and_quiz_rule_fallback(self, tmp_path, monkeypatch):

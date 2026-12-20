@@ -308,9 +308,10 @@ def build_queue(
 
 def build_queue_default(
     wordbook_id: str, new_per_day: int, review_per_day: int,
-    mode: str = QUEUE_MIXED, limit: int = 0,
+    mode: str = QUEUE_MIXED, limit: int = 0, focus_override: str = "",
 ) -> list[QueueItem]:
-    focus = db.get_setting("plan_focus", "mixed")
+    allowed_focus = {"mixed", "review", "mistakes", "sentences", "dictation"}
+    focus = focus_override if focus_override in allowed_focus else db.get_setting("plan_focus", "mixed")
     effective_new = new_per_day
     if db.get_setting("plan_pause_new", "0") == "1" and mode == QUEUE_MIXED:
         effective_new = 0
@@ -389,18 +390,11 @@ def apply_review(
         )
         review_id = int(cur.lastrowid)
 
-        # 复习日志也用 fsrs 的 ReviewLog 留档，将来可跑参数优化
-        _log_row = conn.execute(
-            """INSERT INTO attempts(kind, prompt, expected, answer, verdict, score, created_at)
-               VALUES (?, ?, '', ?, ?, ?, ?)""",
-            (mode, str(word_id), answer,
-             "correct" if correct else "wrong", float(rating), db.utcnow()),
-        )
+        # 作答明细由 /api/answer 统一写入（带 review_id），这里不再重复写 attempts
 
     return {
         "card_id": card_id,
         "review_id": review_id,
-        "attempt_id": int(_log_row.lastrowid),
         "state": int(updated.state),
         "stability": updated.stability,
         "difficulty": updated.difficulty,

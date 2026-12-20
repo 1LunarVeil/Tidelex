@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import type { TranslationGrade } from '../types'
 import PlayButton from '../components/PlayButton'
@@ -44,10 +44,12 @@ export default function TranslatePage({ voice, onContext }: Props) {
   const [explainEngine, setExplainEngine] = useState('')
   const [explainBusy, setExplainBusy] = useState(false)
   const [elapsed, setElapsed] = useState(0)
+  const onContextRef = useRef(onContext)
+  onContextRef.current = onContext
 
   useEffect(() => {
-    onContext?.(source.slice(0, 300))
-  }, [source, onContext])
+    onContextRef.current?.(source.slice(0, 300))
+  }, [source])
 
   useEffect(() => {
     if (!busy) {
@@ -109,6 +111,10 @@ export default function TranslatePage({ voice, onContext }: Props) {
 
   const addToSentenceLib = async () => {
     if (!source.trim()) return
+    if (mode === 'zh2en') {
+      setError('长难句句库存放英文原句：请切到「英译中」或直接粘贴英文原句再保存。')
+      return
+    }
     try {
       const r = await api.importSentences({
         items: [{ en: source.trim(), zh: reference.trim() || undefined }],

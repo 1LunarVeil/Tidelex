@@ -49,7 +49,8 @@ def overview(wordbook_id: str) -> dict:
 
         today_row = conn.execute(
             """SELECT COUNT(*) AS n,
-                      SUM(CASE WHEN r.rating = 1 THEN 1 ELSE 0 END) AS wrong
+                      SUM(CASE WHEN r.rating = 1 THEN 1 ELSE 0 END) AS wrong,
+                      SUM(r.elapsed_ms) AS elapsed_ms
                FROM reviews r WHERE date(r.reviewed_at, 'localtime') = ?""",
             (today,),
         ).fetchone()
@@ -83,6 +84,7 @@ def overview(wordbook_id: str) -> dict:
         "today": {
             "reviews": int(today_row["n"] or 0),
             "wrong": int(today_row["wrong"] or 0),
+            "minutes": round(int(today_row["elapsed_ms"] or 0) / 60000, 1),
         },
         "streak": streak,
         "progress": _pct(learned, total),
@@ -160,7 +162,7 @@ def mode_breakdown(days: int = 30) -> list[dict]:
                GROUP BY mode""",
             (start,),
         ).fetchall()
-    label = {"recognize": "认词", "spell": "拼写", "recall": "释义回忆"}
+    label = {"recognize": "认词", "spell": "拼写", "recall": "释义回忆", "dictation": "听写"}
     return [
         {
             "mode": r["mode"],
@@ -240,7 +242,7 @@ def exam_stats(days: int = 90) -> dict:
     start = (datetime.now().date() - timedelta(days=days - 1)).isoformat()
     with db.get_db() as conn:
         rows = conn.execute(
-            "SELECT * FROM exams WHERE exam_date >= ? ORDER BY exam_date DESC", (start,)
+            "SELECT * FROM exams WHERE exam_date >= ? ORDER BY exam_date DESC, id DESC", (start,)
         ).fetchall()
     by_type: dict[str, dict] = {}
     for r in rows:
@@ -259,17 +261,58 @@ def exam_stats(days: int = 90) -> dict:
         for k, v in by_type.items()
     ]
     items.sort(key=lambda x: x["accuracy"])
-    return {"by_type": items, "sessions": len(rows)}
+    recent = [
+        {
+            "id": r["id"],
+            "exam_date": r["exam_date"],
+            "paper": r["paper"],
+            "qtype": r["qtype"],
+            "total": r["total"],
+            "correct": r["correct"],
+            "accuracy": round(r["correct"] / r["total"] * 100, 1) if r["total"] else 0,
+            "causes": r["causes"] or "",
+            "note": r["note"] or "",
+        }
+        for r in rows[:20]
+    ]
+    return {"by_type": items, "sessions": len(rows), "recent": recent}
+
+
+def translation_stats(days: int = 30) -> dict:
+    """翻译批改统计（真实 attempts 记录，rule/ai 分开计数）。"""
+    start = (datetime.now().date() - timedelta(days=days - 1)).isoformat()
+    with db.get_db() as conn:
+        row = conn.execute(
+            """SELECT COUNT(*) AS n, AVG(score) AS avg_score,
+                      SUM(CASE WHEN verdict = 'ai' THEN 1 ELSE 0 END) AS ai_count,
+                      SUM(CASE WHEN verdict = 'rule' THEN 1 ELSE 0 END) AS rule_count,
+                      MAX(created_at) AS last_at
+               FROM attempts
+               WHERE kind = 'translate' AND date(created_at, 'localtime') >= ?""",
+            (start,),
+        ).fetchone()
+    total = int(row["n"] or 0)
+    return {
+        "total": total,
+        "avg_score": round(float(row["avg_score"]), 1) if row["avg_score"] is not None else None,
+        "ai_count": int(row["ai_count"] or 0),
+        "rule_count": int(row["rule_count"] or 0),
+        "last_at": row["last_at"] or "",
+    }
 
 
 def weekly_report_data(wordbook_id: str) -> dict:
     """给 AI 的结构化周报输入。字段都是短句/数字，方便模型抓重点。"""
+    from . import sentences as sentences_mod
+
     act = daily_activity(7)
     modes = mode_breakdown(7)
     hard = hardest_words(12, wordbook_id)
     ov = overview(wordbook_id)
     tags = error_tags(7)
     exams = exam_stats(7)
+    sent = sentences_mod.stats()
+    translations = translation_stats(7)
 
     return {
         "周期": f"{act[0]['date']} 至 {act[-1]['date']}",
@@ -295,6 +338,14 @@ def weekly_report_data(wordbook_id: str) -> dict:
         "反复出错的词": [w["headword"] for w in hard],
         "真题错因": tags,
         "真卷成绩": exams["by_type"],
+        "长难句": {
+            "总句数": sent["total"],
+            "已练": sent["practiced"],
+            "缺译文": sent["untranslated"],
+            "平均最好成绩": sent["avg_best"],
+            "难度分布": sent["by_level"],
+        },
+        "翻译批改": translations,
         "可投入时间": f"每天约 {db.get_int_setting('daily_minutes', 60)} 分钟",
         "考试时间": db.get_setting("exam_date", ""),
     }

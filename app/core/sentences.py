@@ -14,6 +14,62 @@ import re
 
 from . import db
 
+# 内置自编示例句库：帮助首次使用的人立刻有句子可练（非真题原文，避免版权问题）。
+# 用户仍可粘贴真题阅读/翻译原文，或从「翻译」页存入句库。
+SAMPLE_SENTENCES: list[dict] = [
+    {
+        "en": "The assumption that technological progress will automatically improve the quality of education overlooks the fact that teachers, not devices, determine how effectively knowledge is conveyed.",
+        "zh": "认为技术进步会自动提升教育质量的假设忽略了一个事实：决定知识传授效果的，是教师而不是设备。",
+        "source": "示例句库",
+    },
+    {
+        "en": "Although the report acknowledges the urgency of the problem, it offers few practical solutions that can be implemented within the limited budget available to local governments.",
+        "zh": "尽管报告承认问题的紧迫性，但它几乎没有提出能在地方政府有限预算内实施的可行方案。",
+        "source": "示例句库",
+    },
+    {
+        "en": "What makes the debate so difficult is that both sides rely on evidence that, while statistically valid, says little about the everyday experiences of ordinary people.",
+        "zh": "这场争论之所以如此困难，是因为双方所依赖的证据虽然在统计上成立，却几乎无法说明普通人的日常经历。",
+        "source": "示例句库",
+    },
+    {
+        "en": "The more carefully we examine the historical record, the harder it becomes to maintain the view that economic growth alone is sufficient to reduce social inequality.",
+        "zh": "我们越仔细地考察历史记录，就越难坚持这样一种观点：仅靠经济增长就足以减少社会不平等。",
+        "source": "示例句库",
+    },
+    {
+        "en": "Tourism, which for decades was regarded as a harmless source of revenue, has begun to attract criticism from residents who feel that their communities are being transformed beyond recognition.",
+        "zh": "旅游业几十年来一直被视为无害的收入来源，如今却开始受到居民的批评，他们觉得自己的社区正被改造得面目全非。",
+        "source": "示例句库",
+    },
+    {
+        "en": "It is not until we compare the two proposals side by side that we realize how fundamentally they differ in their assumptions about human motivation.",
+        "zh": "直到我们把两项提案并排比较，才意识到它们在关于人类动机的假设上有多么根本的差异。",
+        "source": "示例句库",
+    },
+    {
+        "en": "Faced with a rapidly aging population, many governments are experimenting with policies that would have seemed politically impossible only a generation ago.",
+        "zh": "面对迅速老龄化的人口，许多政府正在尝试一些仅在一代人之前看来在政治上不可能的政策。",
+        "source": "示例句库",
+    },
+    {
+        "en": "The fact that a solution works in one country does not mean that it can be transplanted to another without adapting it to local conditions and cultural expectations.",
+        "zh": "一种方案在一个国家行之有效，并不意味着它可以不经调整地移植到另一个国家，而不顾当地条件和文化期待。",
+        "source": "示例句库",
+    },
+    {
+        "en": "While it is tempting to blame social media for the decline in face-to-face communication, such an explanation ignores the deeper changes in the way people work and live.",
+        "zh": "虽然把面对面交流的减少归咎于社交媒体很有诱惑力，但这种解释忽略了人们工作和生活方式更深层的变化。",
+        "source": "示例句库",
+    },
+    {
+        "en": "Scientists who study the long-term effects of sleep deprivation warn that the consequences are far more serious than most people, especially young professionals, are willing to admit.",
+        "zh": "研究长期睡眠不足影响的科学家警告说，其后果远比大多数人——尤其是年轻职场人士——愿意承认的要严重。",
+        "source": "示例句库",
+    },
+]
+
+
 # 句末：句号/问号/叹号 + 可选引号右括号，后面接空白和大写或结尾
 SENT_END = re.compile(r'(?<=[.!?])["\')\]]?\s+(?=[A-Z"\'(\[])')
 # 缩写里的句点不当句末（Mr. / e.g. / U.S. / et al.）

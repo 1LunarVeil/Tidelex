@@ -8,6 +8,9 @@ interface Props {
   onOpenWord: (headword: string) => void
 }
 
+const EXAM_QTYPES = ['阅读理解', '完形填空', '新题型', '翻译', '写作', '词汇/语法', '其他']
+const EXAM_CAUSES = ['词汇不认识', '长难句没读懂', '定位错误', '干扰项误导', '时间不够', '粗心', '逻辑不清']
+
 export default function ReviewPage({ wordbookId }: Props) {
   const [stats, setStats] = useState<Stats | null>(null)
   const [report, setReport] = useState('')
@@ -16,6 +19,15 @@ export default function ReviewPage({ wordbookId }: Props) {
   const [error, setError] = useState('')
   const [msg, setMsg] = useState('')
   const [aiDegraded, setAiDegraded] = useState(false)
+  // 真题/套卷记录（写入 exams 表，复盘统计真实读取）
+  const [exQtype, setExQtype] = useState(EXAM_QTYPES[0])
+  const [exPaper, setExPaper] = useState('')
+  const [exDate, setExDate] = useState(new Date().toLocaleDateString('sv-SE'))
+  const [exTotal, setExTotal] = useState(20)
+  const [exCorrect, setExCorrect] = useState(0)
+  const [exCauses, setExCauses] = useState<string[]>([])
+  const [exNote, setExNote] = useState('')
+  const [exBusy, setExBusy] = useState(false)
 
   const load = useCallback(async () => {
     try {
@@ -30,6 +42,44 @@ export default function ReviewPage({ wordbookId }: Props) {
   useEffect(() => {
     load()
   }, [load])
+
+  const addExam = async () => {
+    if (exTotal <= 0 || exCorrect < 0 || exCorrect > exTotal) {
+      setError('请填写有效的题数与正确数（正确数不能大于总题数）')
+      return
+    }
+    setExBusy(true)
+    setError('')
+    try {
+      await api.addExam({
+        qtype: exQtype,
+        total: exTotal,
+        correct: exCorrect,
+        causes: exCauses,
+        note: exNote.trim(),
+        paper: exPaper.trim(),
+        exam_date: exDate || undefined,
+      })
+      setMsg('已记录本次真题/套卷成绩，统计与建议已更新。')
+      setExNote('')
+      setExCauses([])
+      await load()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '记录失败')
+    } finally {
+      setExBusy(false)
+    }
+  }
+
+  const removeExam = async (id: number) => {
+    if (!confirm('删除这条真题记录？')) return
+    try {
+      await api.deleteExam(id)
+      await load()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '删除失败')
+    }
+  }
 
   const genReport = async (withAi: boolean) => {
     setBusy(true)
@@ -67,19 +117,27 @@ export default function ReviewPage({ wordbookId }: Props) {
   }
 
   if (!stats) {
-    return <div className="page"><div className="empty"><span className="spin" />统计中…</div></div>
+    return (
+      <div className="page">
+        <div className="empty">
+          {error ? <div className="alert err">{error}</div> : <><span className="spin" />统计中…</>}
+          {error && <button className="btn" onClick={load}>重试</button>}
+        </div>
+      </div>
+    )
   }
 
   const ov = stats.overview
   const diag = stats.diagnosis
   const maxReviews = Math.max(...stats.daily.map((d) => d.reviews), 1)
   const todayStr = new Date().toLocaleDateString('sv-SE')
+  const tr = stats.translation
 
   return (
     <div className="page fade-in">
       <div className="page-head">
         <h2>复盘</h2>
-        <span className="sub">{ov.total} 词的进度</span>
+        <span className="sub">{ov.total} 词的进度 · 数据来自真实作答记录</span>
       </div>
 
       {error && <div className="alert err">{error}</div>}
@@ -96,11 +154,25 @@ export default function ReviewPage({ wordbookId }: Props) {
         </div>
         <div className="card metric" style={{ padding: 14, margin: 0 }}>
           <span className="n">{pct(ov.progress)}</span>
-          <span className="l">大纲进度</span>
+          <span className="l">词本进度</span>
         </div>
         <div className="card metric warn" style={{ padding: 14, margin: 0 }}>
           <span className="n">{ov.due}</span>
           <span className="l">今日到期</span>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-title">今日概况</div>
+        <div className="row" style={{ fontSize: 13 }}>
+          <span>今日作答 <strong>{ov.today.reviews}</strong> 次</span>
+          <span>答错 <strong>{ov.today.wrong}</strong> 次</span>
+          <span>学习时长约 <strong>{ov.today.minutes}</strong> 分钟</span>
+          <span>
+            翻译批改（30 天）<strong>{tr.total}</strong> 次
+            {tr.avg_score !== null ? ` · 均分 ${tr.avg_score}` : ''}
+            {tr.total > 0 ? ` · AI ${tr.ai_count} / 规则 ${tr.rule_count}` : ''}
+          </span>
         </div>
       </div>
 
@@ -175,6 +247,87 @@ export default function ReviewPage({ wordbookId }: Props) {
         </div>
       </div>
 
+      <div className="card">
+        <div className="card-title">记录真题 / 套卷成绩</div>
+        <div className="note" style={{ marginBottom: 10 }}>
+          记录每次刷真题或套卷的题数、正确数和错因，复盘页会按题型统计正确率，并写入周报/诊断。
+        </div>
+        <div className="row" style={{ flexWrap: 'wrap' }}>
+          <div className="field">
+            <label>日期</label>
+            <input type="date" value={exDate} onChange={(e) => setExDate(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>试卷 / 来源（可选）</label>
+            <input
+              type="text"
+              value={exPaper}
+              onChange={(e) => setExPaper(e.target.value)}
+              placeholder="如 2024 英一 Text1"
+            />
+          </div>
+          <div className="field">
+            <label>题型</label>
+            <select value={exQtype} onChange={(e) => setExQtype(e.target.value)}>
+              {EXAM_QTYPES.map((q) => <option key={q} value={q}>{q}</option>)}
+            </select>
+          </div>
+        </div>
+        <div className="row" style={{ flexWrap: 'wrap' }}>
+          <div className="field">
+            <label>总题数</label>
+            <input
+              type="number"
+              min={1}
+              max={200}
+              value={exTotal}
+              onChange={(e) => setExTotal(Number(e.target.value))}
+            />
+          </div>
+          <div className="field">
+            <label>正确数</label>
+            <input
+              type="number"
+              min={0}
+              max={200}
+              value={exCorrect}
+              onChange={(e) => setExCorrect(Number(e.target.value))}
+            />
+          </div>
+          <div className="field">
+            <label>备注（可选）</label>
+            <input
+              type="text"
+              value={exNote}
+              onChange={(e) => setExNote(e.target.value)}
+              placeholder="用时、主要问题…"
+            />
+          </div>
+        </div>
+        <div className="field">
+          <label>错因（可多选）</label>
+          <div className="chips">
+            {EXAM_CAUSES.map((c) => (
+              <button
+                key={c}
+                className={`chip ${exCauses.includes(c) ? 'on' : ''}`}
+                onClick={() => setExCauses((prev) =>
+                  prev.includes(c) ? prev.filter((x) => x !== c) : [...prev, c],
+                )}
+              >
+                {c}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="row" style={{ alignItems: 'center' }}>
+          <button className="btn pri" disabled={exBusy} onClick={addExam}>
+            {exBusy ? <><span className="spin" />保存中</> : '保存记录'}
+          </button>
+          <span className="note">正确率 {exTotal > 0 ? Math.round((exCorrect / exTotal) * 100) : 0}%</span>
+        </div>
+      </div>
+
       {stats.error_tags.length > 0 && (
         <div className="card">
           <div className="card-title">真题错因</div>
@@ -202,6 +355,24 @@ export default function ReviewPage({ wordbookId }: Props) {
               </div>
             ))}
           </div>
+          {stats.exams.recent.length > 0 && (
+            <div style={{ marginTop: 12 }}>
+              <div className="note" style={{ marginBottom: 6 }}>最近记录</div>
+              <div className="list">
+                {stats.exams.recent.map((e) => (
+                  <div className="list-item" key={e.id}>
+                    <span className="w" style={{ minWidth: 92 }}>{e.exam_date}</span>
+                    <span className="m" style={{ whiteSpace: 'normal' }}>
+                      {e.qtype}{e.paper ? ` · ${e.paper}` : ''} · {e.correct}/{e.total}（{e.accuracy}%）
+                      {e.causes ? ` · ${e.causes}` : ''}
+                      {e.note ? ` · ${e.note}` : ''}
+                    </span>
+                    <button className="btn sm ghost" onClick={() => removeExam(e.id)}>删除</button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

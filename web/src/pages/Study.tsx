@@ -10,6 +10,7 @@ interface Props {
   autoAudio: boolean
   queueMode: QueueMode
   limit?: number
+  focus?: string
   onFinished: () => void
   onExit: () => void
   /** 把当前题目的单词告诉上层 AI 助教上下文 */
@@ -43,6 +44,7 @@ export default function StudyPage({
   autoAudio,
   queueMode,
   limit,
+  focus,
   onFinished,
   onExit,
   onContext,
@@ -60,21 +62,27 @@ export default function StudyPage({
   const [busy, setBusy] = useState(false)
   const startedAt = useRef<number>(Date.now())
   const inputRef = useRef<HTMLInputElement>(null)
+  const pageRef = useRef<HTMLDivElement>(null)
+  const onContextRef = useRef(onContext)
+  const autoAudioRef = useRef(autoAudio)
+  onContextRef.current = onContext
+  autoAudioRef.current = autoAudio
 
   useEffect(() => {
     let alive = true
     api
-      .queue(wordbookId, queueMode, limit || 0)
+      .queue(wordbookId, queueMode, limit || 0, focus || '')
       .then((q) => {
         if (!alive) return
         setQueue(q)
+        setIndex(0)
         startedAt.current = Date.now()
       })
       .catch((e) => alive && setError(e.message))
     return () => {
       alive = false
     }
-  }, [wordbookId, queueMode, limit])
+  }, [wordbookId, queueMode, limit, focus])
 
   const item: QueueItem | null = queue?.items[index] ?? null
   const total = queue?.items.length ?? 0
@@ -85,16 +93,20 @@ export default function StudyPage({
       playText(text, { voice, rate, repeat: 1 }).catch(() => {}),
     [voice],
   )
+  const sayRef = useRef(say)
+  sayRef.current = say
 
+  // 只在题目真正切换时重置状态。onContext / say 等回调不能放进依赖，
+  // 否则父组件每次渲染都会生成新函数，导致输入和“看答案”被反复清空（闪屏根因）。
   useEffect(() => {
     if (!item) {
-      onContext?.('')
+      onContextRef.current?.('')
       return
     }
-    onContext?.(item.headword)
-    if (autoAudio) {
+    onContextRef.current?.(item.headword)
+    if (autoAudioRef.current) {
       if (item.mode === 'recognize' || item.mode === 'recall' || item.mode === 'dictation') {
-        say(item.headword)
+        sayRef.current(item.headword)
       }
     }
     startedAt.current = Date.now()
@@ -104,10 +116,19 @@ export default function StudyPage({
     setHint('')
     setHintsUsed(0)
     setFeedbackSent('')
+    setError('')
     if (item.mode !== 'recognize') {
-      setTimeout(() => inputRef.current?.focus(), 30)
+      const timer = window.setTimeout(() => inputRef.current?.focus(), 30)
+      return () => window.clearTimeout(timer)
     }
-  }, [item, autoAudio, say, onContext])
+  }, [item])
+
+  useEffect(() => {
+    if (revealed && item && !result) {
+      // 看答案后把焦点放回页面容器，Enter 仍可继续，不会触发按钮双重事件
+      window.setTimeout(() => pageRef.current?.focus(), 20)
+    }
+  }, [revealed, item, result])
 
   const submit = async (selfRating?: number) => {
     if (!item || busy) return
@@ -190,13 +211,18 @@ export default function StudyPage({
   }, [item, input])
 
   const onKeyDown = (e: React.KeyboardEvent) => {
+    const target = e.target as HTMLElement | null
+    const tag = target?.tagName || ''
+    // 按钮/链接自己处理 Enter 点击，避免和这里重复触发（一次跳两题）
+    if (tag === 'BUTTON' || tag === 'A') return
+    const editable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
     if (e.key === 'Enter') {
       e.preventDefault()
       if (revealed) next()
       else if (canSubmit) submit()
       return
     }
-    if (e.key === ' ' && !revealed && item?.mode !== 'recognize' && !input.trim()) {
+    if (e.key === ' ' && !revealed && !editable && item?.mode !== 'recognize' && !input.trim()) {
       e.preventDefault()
       setRevealed(true)
     }
@@ -251,7 +277,7 @@ export default function StudyPage({
   const isRecognize = item.mode === 'recognize'
 
   return (
-    <div className="page fade-in" onKeyDown={onKeyDown}>
+    <div className="page fade-in" ref={pageRef} tabIndex={-1} onKeyDown={onKeyDown} style={{ outline: 'none' }}>
       <div className="page-head">
         <h2>练习</h2>
         <span className="sub">
@@ -439,8 +465,7 @@ export default function StudyPage({
                 </button>
                 <button className="btn" style={{ flex: 1 }} disabled={busy} onClick={() => setRevealed(true)}>
                   看答案
-                </button>
-              </div>
+                </button>              </div>
             )
           ) : (
             <div className="row" style={{ gap: 8 }}>

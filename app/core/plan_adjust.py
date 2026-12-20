@@ -80,50 +80,58 @@ def build_daily_plan(wordbook_id: str | None = None, available_minutes: int | No
     per_sentence = 180
     per_dictation = 30
 
-    due = min(snap["due"], plan["review_per_day"])
-    new = 0 if plan["pause_new"] else min(snap["unseen"], plan["new_per_day"])
+    due_cap = min(snap["due"], plan["review_per_day"])
+    new_cap = 0 if plan["pause_new"] else min(snap["unseen"], plan["new_per_day"])
+    accuracy = snap["last3_accuracy"]
+    reason_bits: list[str] = []
 
     # 最近正确率偏低：压缩新词、优先复习
-    accuracy = snap["last3_accuracy"]
-    reason_bits = []
     if accuracy is not None and accuracy < 60 and snap["last3_reviews"] >= 10:
-        new = int(new * 0.6)
+        new_cap = int(new_cap * 0.6)
         reason_bits.append("近三天正确率偏低，已减少新词并保留复习")
     if plan["focus"] == "review":
-        new = int(new * 0.5)
+        new_cap = int(new_cap * 0.5)
     elif plan["focus"] == "mistakes":
-        new = 0
-    elif plan["focus"] == "dictation":
-        new = int(new * 0.5)
+        new_cap = 0
+    elif plan["focus"] in ("dictation", "sentences"):
+        new_cap = int(new_cap * 0.5)
 
-    budget_sec = minutes * 60
-    review_sec = due * per_word_review
-    new_sec = new * per_new_word
-    remaining_sec = budget_sec - review_sec - new_sec
-
+    budget_sec = max(60, minutes * 60)
+    remaining_sec = budget_sec
     sentences = 0
-    if remaining_sec > per_sentence and plan["focus"] in ("mixed", "sentences"):
+    dictation = 0
+    if plan["focus"] == "sentences":
+        sentences = min(5, max(1, int(remaining_sec * 0.4 // per_sentence)))
+        remaining_sec -= sentences * per_sentence
+    elif plan["focus"] == "dictation":
+        dictation = min(20, max(1, int(remaining_sec * 0.4 // per_dictation)))
+        remaining_sec -= dictation * per_dictation
+
+    # 先安排到期复习，再用剩余时间安排新词；任务估算与可用时长保持一致
+    due = min(due_cap, max(0, int(remaining_sec // per_word_review)))
+    remaining_sec -= due * per_word_review
+    if due < due_cap:
+        reason_bits.append("时长有限，已压缩复习量")
+    new = min(new_cap, max(0, int(remaining_sec // per_new_word)))
+    remaining_sec -= new * per_new_word
+    if new < new_cap and new_cap > 0:
+        reason_bits.append("时长有限，已压缩新词量")
+
+    if plan["focus"] in ("mixed", "sentences") and sentences == 0:
         sentences = min(5, max(0, int(remaining_sec // per_sentence)))
         remaining_sec -= sentences * per_sentence
-
-    dictation = 0
-    if plan["focus"] == "dictation":
-        dictation = min(20, max(0, int(remaining_sec // per_dictation)))
-    elif remaining_sec > per_dictation * 5 and plan["focus"] == "mixed":
+    if plan["focus"] in ("mixed", "dictation") and dictation == 0:
         dictation = min(10, max(0, int(remaining_sec // per_dictation)))
+        remaining_sec -= dictation * per_dictation
 
-    # 预算远超：按比例压缩复习上限
-    total_sec = due * per_word_review + new * per_new_word + sentences * per_sentence + dictation * per_dictation
-    if total_sec > budget_sec and due > 0:
-        scale = max(0.3, (budget_sec - new * per_new_word) / max(due * per_word_review, 1))
-        due = max(1, int(due * min(1.0, scale)))
-        reason_bits.append("时长有限，已压缩复习量")
+    def est(count: int, seconds: int) -> int:
+        return max(1, round(count * seconds / 60)) if count > 0 else 0
 
     tasks = [
-        {"key": "review", "label": "复习到期词", "count": due, "unit": "词", "estimate_min": round(due * per_word_review / 60)},
-        {"key": "new", "label": "学习新词", "count": new, "unit": "词", "estimate_min": round(new * per_new_word / 60)},
-        {"key": "sentences", "label": "长难句翻译", "count": sentences, "unit": "句", "estimate_min": round(sentences * per_sentence / 60)},
-        {"key": "dictation", "label": "听写训练", "count": dictation, "unit": "词", "estimate_min": round(dictation * per_dictation / 60)},
+        {"key": "review", "label": "复习到期词", "count": due, "unit": "词", "estimate_min": est(due, per_word_review)},
+        {"key": "new", "label": "学习新词", "count": new, "unit": "词", "estimate_min": est(new, per_new_word)},
+        {"key": "sentences", "label": "长难句翻译", "count": sentences, "unit": "句", "estimate_min": est(sentences, per_sentence)},
+        {"key": "dictation", "label": "听写训练", "count": dictation, "unit": "词", "estimate_min": est(dictation, per_dictation)},
     ]
     tasks = [t for t in tasks if t["count"] > 0] or [
         {"key": "review", "label": "复习到期词", "count": 0, "unit": "词", "estimate_min": 0}
@@ -146,6 +154,29 @@ def build_daily_plan(wordbook_id: str | None = None, available_minutes: int | No
         "accuracy": accuracy,
         "reason": "；".join(reason_bits) or "按当前节奏安排",
     }
+
+
+def update_plan_settings(
+    new_per_day: int, review_per_day: int, daily_minutes: int,
+    focus: str = "mixed", pause_new: bool = False,
+) -> dict:
+    """用户手动制定计划：直接校验并保存设置，不受 AI 调整每日次数限制。"""
+    if not isinstance(new_per_day, int) or not 0 <= new_per_day <= 120:
+        raise ValueError("每天新词上限应在 0–120 之间")
+    if not isinstance(review_per_day, int) or not 0 <= review_per_day <= 400:
+        raise ValueError("每天复习上限应在 0–400 之间")
+    if not isinstance(daily_minutes, int) or not 5 <= daily_minutes <= 240:
+        raise ValueError("每日可用分钟应在 5–240 之间")
+    if focus not in FOCUS_LABELS:
+        raise ValueError("学习重点不在可选范围内")
+    db.set_setting("new_per_day", str(new_per_day))
+    db.set_setting("review_per_day", str(review_per_day))
+    db.set_setting("daily_minutes", str(daily_minutes))
+    db.set_setting("plan_focus", focus)
+    db.set_setting("plan_pause_new", "1" if pause_new else "0")
+    plan = build_daily_plan()
+    save_daily_plan(plan, source="manual")
+    return plan
 
 
 def save_daily_plan(plan: dict, source: str = "rule") -> None:

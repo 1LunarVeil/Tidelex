@@ -12,6 +12,7 @@ import type {
   OnlineCatalog,
   DailyPlan,
   Diagnosis,
+  FocusMode,
   Mode,
   MistakeSummary,
   ProviderHealth,
@@ -72,10 +73,11 @@ export const api = {
   today: (wordbookId?: string) =>
     request<Today>(`/today${wordbookId ? `?wordbook_id=${encodeURIComponent(wordbookId)}` : ''}`),
 
-  queue: (wordbookId?: string, mode: QueueMode = 'mixed', limit = 0) => {
+  queue: (wordbookId?: string, mode: QueueMode = 'mixed', limit = 0, focus = '') => {
     const qs = new URLSearchParams({ mode })
     if (wordbookId) qs.set('wordbook_id', wordbookId)
     if (limit > 0) qs.set('limit', String(limit))
+    if (focus) qs.set('focus', focus)
     return request<Queue>(`/queue?${qs}`)
   },
 
@@ -107,7 +109,10 @@ export const api = {
 
   onlineWordbooks: () => request<OnlineCatalog>('/wordbooks/online'),
   downloadOnlineWordbook: (itemId: string) =>
-    request<{ id: string; name: string; inserted: number; updated: number; total: number; source: string; license: string }>(
+    request<{
+      id: string; catalog_id: string; name: string; inserted: number; updated: number
+      total: number; source: string; license: string
+    }>(
       `/wordbooks/online/${encodeURIComponent(itemId)}/download`,
       { method: 'POST' },
     ),
@@ -162,7 +167,10 @@ export const api = {
   },
 
   deleteWordbook: (id: string) =>
-    request<{ ok: boolean }>(`/wordbooks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    request<{ ok: boolean; deleted?: string; active_wordbook?: string }>(
+      `/wordbooks/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
 
   // 朗读
   ttsUrl: (text: string, voice?: string, rate?: number) => {
@@ -301,7 +309,14 @@ export const api = {
   budget: () => request<BudgetState>('/ai/budget'),
 
   // 学习计划 / 反馈
-  planToday: () => request<DailyPlan>('/plan/today?save=true'),
+  planToday: () => request<DailyPlan>('/plan/today'),
+  savePlan: (body: {
+    new_per_day: number
+    review_per_day: number
+    daily_minutes: number
+    focus: FocusMode
+    pause_new: boolean
+  }) => request<DailyPlan>('/plan/settings', { method: 'PUT', body: JSON.stringify(body) }),
   submitFeedback: (body: {
     content?: string
     mood?: number | null
@@ -336,7 +351,9 @@ export const api = {
     causes: string[]
     note: string
     paper: string
+    exam_date?: string
   }) => request<{ ok: boolean }>('/exams', { method: 'POST', body: JSON.stringify(body) }),
+  deleteExam: (id: number) => request<{ ok: boolean }>(`/exams/${id}`, { method: 'DELETE' }),
 
   // 统计
   stats: (wordbookId?: string, days = 14) =>
@@ -407,6 +424,12 @@ export const api = {
     request<{ inserted: number; updated: number; skipped: number; checked: number }>(
       '/sentences/import',
       { method: 'POST', body: JSON.stringify(body) },
+    ),
+
+  importSampleSentences: () =>
+    request<{ inserted: number; updated: number; skipped: number; checked: number }>(
+      '/sentences/samples',
+      { method: 'POST' },
     ),
 
   pickSentences: (n = 5, level = '', source = '', favorite = false) =>

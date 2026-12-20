@@ -44,13 +44,14 @@ def get_queue(
     wordbook_id: str | None = None,
     mode: str = scheduler.QUEUE_MIXED,
     limit: int = 0,
+    focus: str = "",
 ):
     wb = wordbook_id or db.get_setting("active_wordbook", "kaoyan-5500")
     items = scheduler.build_queue_default(
         wb,
         db.get_int_setting("new_per_day", 45),
         db.get_int_setting("review_per_day", 150),
-        mode=mode, limit=max(0, limit),
+        mode=mode, limit=max(0, limit), focus_override=focus,
     )
     return {
         "wordbook_id": wb,
@@ -113,9 +114,9 @@ def post_answer(body: AnswerIn):
                                     verdict, score, feedback_json, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                out["review_id"], mode, expected, expected, body.answer,
+                out["review_id"], mode, str(body.word_id), expected, body.answer,
                 verdict, float(rating),
-                json.dumps(detail, ensure_ascii=False), db.utcnow(),
+                json.dumps({**detail, "mode": mode}, ensure_ascii=False), db.utcnow(),
             ),
         )
 
@@ -145,6 +146,7 @@ def list_builtin_wordbooks():
     if not config.WORDBOOK_DIR.exists():
         return {"items": [], "hint": "词本尚未生成，可使用「下载 ECDICT 并构建词本」。"}
     existing = {w["id"] for w in vocab.list_wordbooks()}
+    online_ids = online_wordbooks.catalog_local_ids()
     items = []
     for p in sorted(config.WORDBOOK_DIR.glob("*.json")):
         try:
@@ -152,14 +154,22 @@ def list_builtin_wordbooks():
         except (OSError, json.JSONDecodeError):
             continue
         if payload.get("kind") == "online":
-            # 在线下载的词本只出现在「在线词本」区，不重复列为内置词本
+            # 在线下载的词本属于本地词本，不重复列为内置词本
+            continue
+        wb_id = payload.get("id", p.stem)
+        if wb_id in existing:
+            # 已经导入本地词本的构建模板不重复展示；删除本地词本后可重新构建
+            continue
+        if wb_id in online_ids:
+            # 四级/六级等与在线词本同一套词表：统一由在线词本槽位提供，避免两处重复
             continue
         items.append({
-            "id": payload.get("id", p.stem),
+            "id": wb_id,
             "name": payload.get("name", p.stem),
             "description": payload.get("description", ""),
             "count": len(payload.get("entries") or []),
-            "imported": payload.get("id", p.stem) in existing,
+            "imported": False,
+            "source": payload.get("source", ""),
         })
     return {"items": items}
 
@@ -170,6 +180,7 @@ def load_builtin_wordbooks(only: str = "", reload_all: bool = False):
         raise HTTPException(400, "词本尚未生成，可使用「下载 ECDICT 并构建词本」。")
     wanted = {s.strip() for s in only.split(",") if s.strip()}
     existing = {w["id"] for w in vocab.list_wordbooks()}
+    online_ids = online_wordbooks.catalog_local_ids()
     loaded = []
     for p in sorted(config.WORDBOOK_DIR.glob("*.json")):
         try:
@@ -180,6 +191,10 @@ def load_builtin_wordbooks(only: str = "", reload_all: bool = False):
         if payload.get("kind") == "online":
             continue
         if wanted and wb_id not in wanted:
+            continue
+        if wb_id in online_ids:
+            # 与在线词本共用槽位：只允许通过在线词本下载，避免内置/在线两份同名词本
+            loaded.append({"id": wb_id, "error": "该词本请从「在线词本」下载"})
             continue
         if wb_id in existing and not reload_all:
             continue
@@ -243,11 +258,11 @@ class WordbookImport(BaseModel):
 
 @api.post("/wordbooks")
 def create_wordbook(body: WordbookImport):
-    # 普通导入不允许覆盖 ECDICT 构建的内置词本（内置 id 由构建脚本管理）
+    # 普通导入不允许覆盖 ECDICT 构建的内置词本或在线词本保留 id
     if not vocab.valid_wordbook_id(body.id):
         raise HTTPException(400, "词本 id 只能包含字母、数字、下划线与连字符（1-64 字符）")
-    if body.id in vocab.reserved_builtin_ids():
-        raise HTTPException(409, "该 id 属于内置词本，请换一个词本 id")
+    if body.id in vocab.reserved_builtin_ids() or body.id in online_wordbooks.catalog_local_ids():
+        raise HTTPException(409, "该 id 属于系统词本保留 id，请换一个词本 id")
     try:
         payload = body.model_dump()
         vocab.save_payload_file(payload)
@@ -286,8 +301,8 @@ async def upload_wordbook(
     wb_id = (wordbook_id or f"user-{db.utcnow()[:10]}-{len(entries)}")[:64]
     if not vocab.valid_wordbook_id(wb_id):
         raise HTTPException(400, "词本 id 只能包含字母、数字、下划线与连字符（1-64 字符）")
-    if wb_id in vocab.reserved_builtin_ids():
-        raise HTTPException(409, "该 id 属于内置词本，请换一个词本 id")
+    if wb_id in vocab.reserved_builtin_ids() or wb_id in online_wordbooks.catalog_local_ids():
+        raise HTTPException(409, "该 id 属于系统词本保留 id，请换一个词本 id")
     display_name = (name or (Path(file.filename or "词本").stem))[:80]
     payload = {
         "id": wb_id,
@@ -304,12 +319,12 @@ async def upload_wordbook(
 @api.delete("/wordbooks/{wordbook_id}")
 def remove_wordbook(wordbook_id: str):
     try:
-        vocab.delete_wordbook(wordbook_id)
+        result = vocab.delete_wordbook(wordbook_id)
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return {"ok": True}
+    return {"ok": True, **result}
 
 
 @api.get("/wordbooks/{wordbook_id}/export")
@@ -716,6 +731,16 @@ def import_sentences(body: SentencesIn):
     return {**result, "checked": len(items)}
 
 
+@api.post("/sentences/samples")
+def import_sample_sentences():
+    """导入内置自编示例长难句（首次使用即可练习，不涉及真题版权）。"""
+    result = sentences_mod.add_sentences(
+        [dict(x) for x in sentences_mod.SAMPLE_SENTENCES],
+        source="示例句库",
+    )
+    return {**result, "checked": len(sentences_mod.SAMPLE_SENTENCES)}
+
+
 @api.get("/sentences")
 def get_sentences(
     source: str = "",
@@ -1045,6 +1070,27 @@ def plan_today(save: bool = False):
             "max_adjust_per_day": plan_adjust.MAX_ADJUST_PER_DAY}
 
 
+class PlanSettingsIn(BaseModel):
+    new_per_day: int = Field(ge=0, le=120)
+    review_per_day: int = Field(ge=0, le=400)
+    daily_minutes: int = Field(ge=5, le=240)
+    focus: str = "mixed"
+    pause_new: bool = False
+
+
+@api.put("/plan/settings")
+def save_plan_settings(body: PlanSettingsIn):
+    try:
+        plan = plan_adjust.update_plan_settings(
+            body.new_per_day, body.review_per_day, body.daily_minutes,
+            body.focus, body.pause_new,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {**plan, "mistakes": mistakes.daily_plan_section(), "adjustments_today": plan_adjust._adjustments_today(),
+            "max_adjust_per_day": plan_adjust.MAX_ADJUST_PER_DAY}
+
+
 class FeedbackIn(BaseModel):
     content: str = ""
     mood: int | None = Field(default=None, ge=1, le=5)
@@ -1145,13 +1191,21 @@ def add_exam(body: ExamIn):
     if body.correct > body.total:
         raise HTTPException(400, "正确数不能大于总题数")
     day = body.exam_date or db.local_date()
+    try:
+        datetime.strptime(day, "%Y-%m-%d")
+    except ValueError as exc:
+        raise HTTPException(400, "记录日期格式应为 YYYY-MM-DD") from exc
+    qtype = body.qtype.strip()
+    if not qtype:
+        raise HTTPException(400, "请填写题型")
     with db.get_db() as conn:
         conn.execute(
             """INSERT INTO exams(exam_date, paper, qtype, total, correct, causes,
                                  note, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (day, body.paper, body.qtype, body.total, body.correct,
-             ",".join(body.causes), body.note, db.utcnow()),
+            (day, body.paper.strip()[:80], qtype[:30], body.total, body.correct,
+             ",".join(c.strip()[:20] for c in body.causes if c.strip())[:200],
+             body.note.strip()[:500], db.utcnow()),
         )
     return {"ok": True}
 
@@ -1159,6 +1213,15 @@ def add_exam(body: ExamIn):
 @api.get("/exams")
 def get_exams():
     return analytics.exam_stats(365)
+
+
+@api.delete("/exams/{exam_id}")
+def remove_exam(exam_id: int):
+    with db.get_db() as conn:
+        cur = conn.execute("DELETE FROM exams WHERE id = ?", (exam_id,))
+    if not cur.rowcount:
+        raise HTTPException(404, "记录不存在")
+    return {"ok": True}
 
 
 # ---------------- 统计与复盘 ----------------
@@ -1173,6 +1236,7 @@ def get_stats(wordbook_id: str | None = None, days: int = 14):
         "hardest": analytics.hardest_words(15, wb),
         "error_tags": analytics.error_tags(30),
         "exams": analytics.exam_stats(90),
+        "translation": analytics.translation_stats(30),
         "projection": analytics.projected_finish(wb),
         "diagnosis": diagnosis.rule_diagnosis(wb),
     }

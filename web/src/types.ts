@@ -62,7 +62,7 @@ export interface Today {
   unseen: number
   due: number
   bands: Band[]
-  today: { reviews: number; wrong: number }
+  today: { reviews: number; wrong: number; minutes?: number }
   streak: number
   progress: number
   new_per_day: number
@@ -110,6 +110,8 @@ export interface BuiltinWordbook {
   description: string
   count: number
   imported: boolean
+  source?: string
+  online_available?: boolean
 }
 
 export interface BuildStatus {
@@ -131,6 +133,7 @@ export interface VoicePreset {
 
 export interface OnlineWordbook {
   id: string
+  local_id?: string
   name: string
   description: string
   category: string
@@ -192,6 +195,18 @@ export interface ExamTypeStat {
   accuracy: number
 }
 
+export interface ExamRecord {
+  id: number
+  exam_date: string
+  paper: string
+  qtype: string
+  total: number
+  correct: number
+  accuracy: number
+  causes: string
+  note: string
+}
+
 export interface Diagnosis {
   wordbook_id: string
   period: string
@@ -212,7 +227,8 @@ export interface Stats {
   modes: ModeStat[]
   hardest: HardWord[]
   error_tags: { tag: string; count: number }[]
-  exams: { by_type: ExamTypeStat[]; sessions: number }
+  exams: { by_type: ExamTypeStat[]; sessions: number; recent: ExamRecord[] }
+  translation: { total: number; avg_score: number | null; ai_count: number; rule_count: number; last_at: string }
   projection: Projection
   diagnosis: Diagnosis
 }

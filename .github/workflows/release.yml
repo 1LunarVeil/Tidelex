@@ -28,19 +28,102 @@ jobs:
           if ("v$ver" -ne "${{ github.ref_name }}") {
             throw "Tag ${{ github.ref_name }} does not match APP_VERSION $ver"
           }
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
       - name: Build
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt -r requirements-dev.txt
           python scripts/build_desktop.py
-      - name: Zip artifact
+      - name: Smoke test exe and portable zip
         shell: pwsh
         run: |
-          Compress-Archive -Path "dist\Tidelex\*" -DestinationPath "Tidelex-windows.zip" -Force
+          $ready = Join-Path $env:RUNNER_TEMP "tidelex-smoke-ready.json"
+          Remove-Item $ready -ErrorAction SilentlyContinue
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = "dist\Tidelex\Tidelex.exe"
+          $psi.Arguments = "--smoke"
+          $psi.UseShellExecute = $false
+          $psi.CreateNoWindow = $true
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.EnvironmentVariables["ET_HOME"] = Join-Path $env:RUNNER_TEMP "tidelex-smoke"
+          $psi.EnvironmentVariables["ET_NO_DIALOG"] = "1"
+          $psi.EnvironmentVariables["ET_READY_FILE"] = $ready
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          $stdout = $proc.StandardOutput.ReadToEnd()
+          $stderr = $proc.StandardError.ReadToEnd()
+          if (-not $proc.WaitForExit(60000)) { $proc.Kill(); throw "Smoke test timed out" }
+          $stdout | Out-Host
+          if ($proc.ExitCode -ne 0) { throw "Smoke test failed ($($proc.ExitCode)): $stderr" }
+          if (-not (Test-Path $ready)) { throw "Smoke test did not write ready file" }
+          $ver = (Select-String -Path "app\core\config.py" -Pattern '^APP_VERSION = "([^"]+)"').Matches[0].Groups[1].Value
+          $zip = "dist\Tidelex-Portable-$ver-x64.zip"
+          $portableDir = Join-Path $env:RUNNER_TEMP "tidelex-portable"
+          if (Test-Path $portableDir) { Remove-Item -Recurse -Force $portableDir }
+          Expand-Archive -Path $zip -DestinationPath $portableDir -Force
+          $ready = Join-Path $env:RUNNER_TEMP "tidelex-portable-smoke-ready.json"
+          Remove-Item $ready -ErrorAction SilentlyContinue
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = (Join-Path $portableDir "Tidelex\Tidelex.exe")
+          $psi.Arguments = "--smoke"
+          $psi.UseShellExecute = $false
+          $psi.CreateNoWindow = $true
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.EnvironmentVariables["ET_HOME"] = Join-Path $env:RUNNER_TEMP "tidelex-portable-smoke"
+          $psi.EnvironmentVariables["ET_NO_DIALOG"] = "1"
+          $psi.EnvironmentVariables["ET_READY_FILE"] = $ready
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          $stdout = $proc.StandardOutput.ReadToEnd()
+          $stderr = $proc.StandardError.ReadToEnd()
+          if (-not $proc.WaitForExit(60000)) { $proc.Kill(); throw "Smoke test timed out" }
+          $stdout | Out-Host
+          if ($proc.ExitCode -ne 0) { throw "Smoke test failed ($($proc.ExitCode)): $stderr" }
+          if (-not (Test-Path $ready)) { throw "Smoke test did not write ready file" }
+      - name: Verify setup silent install and uninstall
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path "app\core\config.py" -Pattern '^APP_VERSION = "([^"]+)"').Matches[0].Groups[1].Value
+          $setup = "dist\installer\Tidelex-Setup-$ver-x64.exe"
+          $installDir = Join-Path $env:LOCALAPPDATA "Programs\Tidelex"
+          $dataDir = Join-Path $env:LOCALAPPDATA "Tidelex"
+          Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER" -Wait
+          if (-not (Test-Path "$installDir\Tidelex.exe")) { throw "Setup did not install Tidelex.exe" }
+          New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+          Set-Content -Path (Join-Path $dataDir "keep-me.txt") -Value "personal-data-must-survive"
+          $ready = Join-Path $env:RUNNER_TEMP "tidelex-installed-smoke-ready.json"
+          Remove-Item $ready -ErrorAction SilentlyContinue
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = (Join-Path $installDir "Tidelex.exe")
+          $psi.Arguments = "--smoke"
+          $psi.UseShellExecute = $false
+          $psi.CreateNoWindow = $true
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.EnvironmentVariables["ET_HOME"] = Join-Path $env:RUNNER_TEMP "tidelex-installed-smoke"
+          $psi.EnvironmentVariables["ET_NO_DIALOG"] = "1"
+          $psi.EnvironmentVariables["ET_READY_FILE"] = $ready
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          $stdout = $proc.StandardOutput.ReadToEnd()
+          $stderr = $proc.StandardError.ReadToEnd()
+          if (-not $proc.WaitForExit(60000)) { $proc.Kill(); throw "Smoke test timed out" }
+          $stdout | Out-Host
+          if ($proc.ExitCode -ne 0) { throw "Smoke test failed ($($proc.ExitCode)): $stderr" }
+          if (-not (Test-Path $ready)) { throw "Smoke test did not write ready file" }
+          $uninst = Join-Path $installDir "unins000.exe"
+          Start-Process -FilePath $uninst -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait
+          if (Test-Path "$installDir\Tidelex.exe") { throw "Uninstall did not remove Tidelex.exe" }
+          if (-not (Test-Path (Join-Path $dataDir "keep-me.txt"))) { throw "Uninstall deleted personal data" }
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: Tidelex-windows.zip
+          files: |
+            dist/installer/Tidelex-Setup-*-x64.exe
+            dist/Tidelex-Portable-*-x64.zip
+            dist/SHA256SUMS.txt
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}

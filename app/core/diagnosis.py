@@ -9,12 +9,16 @@ from . import analytics, db
 
 def weekly_report_data(wordbook_id: str) -> dict:
     """给 AI 的结构化周报输入。字段都是短句/数字，方便模型抓重点。"""
+    from . import sentences as sentences_mod
+
     act = analytics.daily_activity(7)
     modes = analytics.mode_breakdown(7)
     hard = analytics.hardest_words(12, wordbook_id)
     ov = analytics.overview(wordbook_id)
     tags = analytics.error_tags(7)
     exams = analytics.exam_stats(7)
+    sent = sentences_mod.stats()
+    translations = analytics.translation_stats(7)
     exam_date = db.get_setting("exam_date", "")
     daily_minutes = db.get_int_setting("daily_minutes", 60)
 
@@ -42,6 +46,14 @@ def weekly_report_data(wordbook_id: str) -> dict:
         "反复出错的词": [w["headword"] for w in hard],
         "真题错因": tags,
         "真卷成绩": exams["by_type"],
+        "长难句": {
+            "总句数": sent["total"],
+            "已练": sent["practiced"],
+            "缺译文": sent["untranslated"],
+            "平均最好成绩": sent["avg_best"],
+            "难度分布": sent["by_level"],
+        },
+        "翻译批改": translations,
         "可投入时间": f"每天约 {daily_minutes} 分钟",
         "考试时间": exam_date,
     }
@@ -79,9 +91,19 @@ def rule_diagnosis(wordbook_id: str | None = None) -> dict:
     hard_words = data["反复出错的词"]
     if hard_words:
         advice.append(f"反复出错的词 {len(hard_words)} 个，优先在错题本专项重练。")
+    sentence_stats = data.get("长难句") or {}
+    if sentence_stats.get("总句数", 0) == 0:
+        advice.append("长难句句库为空：可把真题阅读/翻译原文导入句库，按句练习结构与翻译。")
+    elif sentence_stats.get("未练", 0) > 0 and (sentence_stats.get("已练", 0) == 0 or avg_acc is None or avg_acc >= 75):
+        advice.append(f"句库还有 {sentence_stats.get('未练', 0)} 句未练，可安排长难句翻译。")
+    exam_recent = (data.get("真卷成绩") or [])
+    if exam_recent:
+        weakest = min(exam_recent, key=lambda x: x.get("accuracy", 0))
+        if weakest.get("accuracy", 100) < 60:
+            advice.append(f"真题「{weakest.get('qtype', '')}」正确率偏低（{weakest.get('accuracy')}%），优先复盘错因。")
     if not advice:
         advice.append("各题型表现均衡，保持当前节奏并适当增加长难句翻译练习。")
-    if data["连续打卡天数"] >= 7:
+    if data.get("连续打卡天数", 0) >= 7:
         spill = f"已连续学习 {data['连续打卡天数']} 天"
     return {
         "wordbook_id": wb,

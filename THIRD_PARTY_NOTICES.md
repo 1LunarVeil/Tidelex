@@ -32,6 +32,8 @@
 | altgraph / pefile / pywin32-ctypes / setuptools | PyInstaller 构建依赖 | MIT / MIT / BSD-3-Clause / MIT |
 | packaging | 构建依赖 | Apache-2.0 OR BSD-2-Clause |
 | Pillow | 构建期由 logo.png 生成 ico | MIT-CMU（HPND） |
+| Inno Setup | 构建期生成 Windows 安装器（不随源码分发） | Inno Setup License（允许免费分发安装器产物） |
+| Inno Setup ChineseSimplified 翻译 | 安装器简体中文界面 | 随 Inno Setup 翻译项目分发，见 `scripts/installer/ChineseSimplified.isl` 文件头 |
 | pytest / pluggy / iniconfig / Pygments | 测试工具（不进入 exe） | MIT / MIT / MIT / BSD-2-Clause |
 
 ### 前端（打包进 web/dist）

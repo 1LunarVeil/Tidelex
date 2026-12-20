@@ -142,7 +142,12 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
     try {
       const r = await api.loadBuiltin(id, reload)
       const ok = r.loaded.filter((x) => !x.error)
-      setMsg(`导入完成：${ok.map((x) => `${x.id} ${x.total} 词`).join('，')}`)
+      const failed = r.loaded.filter((x) => x.error)
+      if (ok.length) {
+        setMsg(`导入完成：${ok.map((x) => `${x.id} ${x.total} 词`).join('，')}`)
+      } else if (failed.length) {
+        setMsg(failed.map((x) => x.error).join('；'))
+      }
       await loadBooks()
       await loadWords()
     } catch (e) {
@@ -159,7 +164,7 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
     setMsg('')
     try {
       const r = await api.downloadOnlineWordbook(item.id)
-      setMsg(`已下载并导入「${r.name}」：${r.total} 词（来源 ${r.source}，${r.license}）`)
+      setMsg(`已下载「${r.name}」：${r.total} 词（来源 ${r.source}，${r.license}），已加入本地词本`)
       try {
         await loadBooks()
       } catch {
@@ -174,6 +179,25 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
       setOnlineErr(e instanceof Error ? e.message : '下载失败，请检查网络连接')
     } finally {
       setOnlineBusyId('')
+      setBusy(false)
+    }
+  }
+
+  const doDeleteBook = async (book: Wordbook) => {
+    if (!confirm(`删除本地词本「${book.name}」？\n学习记录会保留；之后可以在「在线词本」重新下载。`)) return
+    setBusy(true)
+    setMsg('')
+    try {
+      const r = await api.deleteWordbook(book.id)
+      setMsg(`已删除「${book.name}」${r.active_wordbook ? `，当前词本已切换` : ''}`)
+      await loadBooks()
+      await loadWords()
+      if (book.id === wordbookId && r.active_wordbook) {
+        await onSelectWordbook(r.active_wordbook)
+      }
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : '删除失败')
+    } finally {
       setBusy(false)
     }
   }
@@ -276,14 +300,24 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
         <div className="card-title">当前词本</div>
         <div className="chips">
           {books.map((b) => (
-            <button
-              key={b.id}
-              className={`chip ${b.id === wordbookId ? 'on' : ''}`}
-              onClick={() => onSelectWordbook(b.id)}
-            >
-              {b.name}
-              <span style={{ opacity: 0.6, marginLeft: 5 }}>{b.real_count}</span>
-            </button>
+            <span key={b.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <button
+                className={`chip ${b.id === wordbookId ? 'on' : ''}`}
+                onClick={() => onSelectWordbook(b.id)}
+              >
+                {b.name}
+                <span style={{ opacity: 0.6, marginLeft: 5 }}>{b.real_count}</span>
+                {b.kind === 'online' && <span className="tag grey" style={{ marginLeft: 5 }}>在线</span>}
+              </button>
+              <button
+                className="btn sm ghost"
+                title={`删除本地词本「${b.name}」`}
+                disabled={busy}
+                onClick={() => doDeleteBook(b)}
+              >
+                ✕
+              </button>
+            </span>
           ))}
         </div>
         {books.length === 0 && (
@@ -294,7 +328,7 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
       <div className="card">
         <div className="card-title">在线词本</div>
         <div className="note" style={{ marginBottom: 10 }}>
-          联网时可直接选择词本下载到本机；下载后离线可用，已校验文件哈希。
+          联网时可直接选择词本下载到本机；下载后离线可用，已校验文件哈希。已下载的词本会进入上方「当前词本」，并从下方列表移除。
         </div>
         {onlineErr && (
           <div className="alert err" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -303,7 +337,7 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
           </div>
         )}
         <div className="list">
-          {(online?.items || []).map((it) => (
+          {(online?.items || []).filter((it) => !it.installed).map((it) => (
             <div className="list-item" key={it.id}>
               <span className="tag blue" style={{ minWidth: 42, textAlign: 'center' }}>{it.category}</span>
               <div style={{ flex: 1, minWidth: 0 }}>
@@ -318,11 +352,17 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
                 disabled={Boolean(onlineBusyId)}
                 onClick={() => doDownloadOnline(it)}
               >
-                {onlineBusyId === it.id ? '下载中…' : it.installed ? '重新下载' : '下载'}
+                {onlineBusyId === it.id ? '下载中…' : '下载'}
               </button>
             </div>
           ))}
-          {!online?.items?.length && <div className="list-item"><span className="note">暂无在线词本目录</span></div>}
+          {online?.items?.length ? (
+            online.items.every((it) => it.installed) && (
+              <div className="list-item"><span className="note">在线词本已全部下载到本地，可在上方「当前词本」中查看和使用。</span></div>
+            )
+          ) : (
+            <div className="list-item"><span className="note">暂无在线词本目录</span></div>
+          )}
         </div>
         <div className="note" style={{ marginTop: 8 }}>
           词本数据来自 qwerty-learner（{online?.license || 'GPL-3.0'}），由你主动下载到本机，本软件不再分发。
@@ -331,6 +371,10 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
 
       <div className="card">
         <div className="card-title">内置词本</div>
+        <div className="note" style={{ marginBottom: 10 }}>
+          通过「下载 ECDICT 并构建词本」在本地生成；已导入的词本会出现在上方「当前词本」。
+          四级/六级等与在线词本相同的词本统一从「在线词本」下载，不在这里重复出现。
+        </div>
         {builtin.length > 0 ? (
           <div className="list">
             {builtin.map((b) => (
@@ -339,12 +383,11 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
                   <div style={{ fontWeight: 550 }}>
                     {b.name}
                     <span className="tag" style={{ marginLeft: 8 }}>{b.count} 词</span>
-                    {b.imported && <span className="tag grey" style={{ marginLeft: 5 }}>已导入</span>}
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>{b.description}</div>
                 </div>
-                <button className="btn sm" disabled={busy} onClick={() => doLoadBuiltin(b.id, b.imported)}>
-                  {b.imported ? '重新导入' : '导入'}
+                <button className="btn sm" disabled={busy} onClick={() => doLoadBuiltin(b.id)}>
+                  导入
                 </button>
               </div>
             ))}

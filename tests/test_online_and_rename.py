@@ -36,6 +36,16 @@ class TestCatalogIntegrity:
         for kw in ("四级", "六级", "考研"):
             assert kw in names
 
+    def test_catalog_local_ids_unique_and_reserved(self):
+        from app.core import online_wordbooks as ow
+        from app.core import vocab
+
+        local_ids = [c.canonical_id for c in ow.CATALOG]
+        assert len(local_ids) == len(set(local_ids))
+        for wid in local_ids:
+            assert vocab.valid_wordbook_id(wid)
+            assert not wid.startswith("online-")
+
     def test_validate_rejects_bad_urls(self):
         from app.core import online_wordbooks as ow
 
@@ -264,6 +274,14 @@ class TestTidelexRename:
         build = (root / "scripts" / "build_desktop.py").read_text(encoding="utf-8")
         assert "Tidelex.spec" in build and "dist/Tidelex/Tidelex.exe" in build.replace("\\", "/")
         assert "npm" in build and "ci" in build
+        assert "Tidelex.iss" in build and "Tidelex-Setup-" in build and "Tidelex-Portable-" in build
+        iss = (root / "scripts" / "installer" / "Tidelex.iss").read_text(encoding="utf-8")
+        assert "PrivilegesRequired=lowest" in iss
+        assert "DefaultDirName={localappdata}\\Programs\\Tidelex" in iss
+        assert "AppMutex=Global\\TidelexSingleInstance_v1" in iss
+        assert "DataDir := ExpandConstant('{localappdata}\\Tidelex')" in iss
+        assert "MB_DEFBUTTON2" in iss
+        assert (root / "scripts" / "installer" / "ChineseSimplified.isl").is_file()
         shortcut = (root / "scripts" / "create_shortcut.ps1").read_text(encoding="utf-8")
         assert "Tidelex.exe" in shortcut
         pkg = (root / "web" / "package.json").read_text(encoding="utf-8")

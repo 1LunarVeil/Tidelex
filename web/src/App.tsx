@@ -33,6 +33,7 @@ const NAV: { key: Tab; label: string; ico: string }[] = [
 export interface StudyStart {
   mode: 'mixed' | 'review' | 'mistakes'
   limit?: number
+  focus?: string
 }
 
 export default function App() {
@@ -205,7 +206,8 @@ export default function App() {
         {tab === 'plan' && (
           <PlanPage
             wordbookId={wordbookId}
-            onStart={(mode, limit) => startStudy({ mode, limit })}
+            onStart={(mode, limit, focus) => startStudy({ mode, limit, focus })}
+            onOpenSentences={() => setTab('sentences')}
             onChanged={refresh}
           />
         )}
@@ -216,6 +218,7 @@ export default function App() {
             voice={settings.tts_voice || 'en-US-AriaNeural'}
             autoAudio={settings.auto_audio === '1'}
             queueMode={studyStart.mode}
+            focus={studyStart.focus}
             limit={studyStart.limit}
             onFinished={finishSession}
             onExit={() => {
