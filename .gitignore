@@ -1,0 +1,51 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+pyinstaller/
+build/
+dist/
+
+# 数据（体积大、含个人学习记录 / 第三方数据 / 密钥）
+data/
+/english.db
+/english.db-wal
+/english.db-shm
+/wordbooks/
+/ecdict/
+/tts/
+/recordings/
+/models/
+/logs/
+/webview2/
+/edge-profile/
+/instance.json
+/instance.tmp
+data/ecdict/
+data/ref/
+data/wordbooks/
+data/tts/
+data/recordings/
+data/models/
+data/logs/
+data/webview2/
+data/edge-profile/
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/instance.json
+data/instance.tmp
+
+# 前端
+web/node_modules/
+web/dist/
+web/tsconfig.tsbuildinfo
+web/.mimosa/
+
+# 本机工具产物
+.mimosa/
+.playwright-mcp/
+*.log
+*.lnk
+.tmpcheck/

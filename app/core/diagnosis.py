@@ -1,0 +1,152 @@
+"""学习分析：周报、诊断与每日计划输入（去除写死的用户画像）。"""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta
+
+from . import analytics, db
+
+
+def weekly_report_data(wordbook_id: str) -> dict:
+    """给 AI 的结构化周报输入。字段都是短句/数字，方便模型抓重点。"""
+    act = analytics.daily_activity(7)
+    modes = analytics.mode_breakdown(7)
+    hard = analytics.hardest_words(12, wordbook_id)
+    ov = analytics.overview(wordbook_id)
+    tags = analytics.error_tags(7)
+    exams = analytics.exam_stats(7)
+    exam_date = db.get_setting("exam_date", "")
+    daily_minutes = db.get_int_setting("daily_minutes", 60)
+
+    return {
+        "周期": f"{act[0]['date']} 至 {act[-1]['date']}",
+        "词本": wordbook_id,
+        "词本进度": {
+            "总词数": ov["total"],
+            "已学": ov["learned"],
+            "未学": ov["unseen"],
+            "今日到期": ov["due"],
+        },
+        "掌握度分布": {b["label"]: b["count"] for b in ov["bands"]},
+        "连续打卡天数": ov["streak"],
+        "近七天": [
+            {
+                "日期": d["date"][5:],
+                "作答次数": d["reviews"],
+                "正确率": d["accuracy"],
+                "涉及词数": d["cards"],
+            }
+            for d in act
+        ],
+        "分题型表现": modes,
+        "反复出错的词": [w["headword"] for w in hard],
+        "真题错因": tags,
+        "真卷成绩": exams["by_type"],
+        "可投入时间": f"每天约 {daily_minutes} 分钟",
+        "考试时间": exam_date,
+    }
+
+
+def rule_diagnosis(wordbook_id: str | None = None) -> dict:
+    """无 AI 时的规则版学习诊断：识别瓶颈与短板，给出可执行建议。"""
+    wb = wordbook_id or db.get_setting("active_wordbook", "kaoyan-5500")
+    data = weekly_report_data(wb)
+    modes = {m["mode"]: m for m in data["分题型表现"]}
+    act = data["近七天"]
+    total = sum(d["作答次数"] for d in act)
+    accs = [d["正确率"] for d in act if d["正确率"] is not None]
+    avg_acc = round(sum(accs) / len(accs), 1) if accs else None
+    spill = None
+    recognize = modes.get("recognize")
+    spell = modes.get("spell")
+    recall = modes.get("recall")
+    bottleneck = "词汇输入量"
+    advice: list[str] = []
+
+    if spell and recognize and spell["count"] >= 5 and spell["accuracy"] + 12 < recognize["accuracy"]:
+        bottleneck = "拼写产出"
+        advice.append("拼写正确率明显低于认词：减少纯认词，把拼写加入每日复习。")
+    elif recall and spell and recall["count"] >= 5 and recall["accuracy"] + 12 < spell["accuracy"]:
+        bottleneck = "释义回忆"
+        advice.append("释义回忆明显偏弱：多看例句与搭配，回忆时先写核心义项。")
+    elif total == 0:
+        bottleneck = "尚未开始"
+        advice.append("本周还没有学习记录，从今天的每日计划开始。")
+    elif avg_acc is not None and avg_acc < 70:
+        bottleneck = "正确率与节奏"
+        advice.append("整体正确率偏低：降低新词量，优先复习到期词与错题。")
+
+    hard_words = data["反复出错的词"]
+    if hard_words:
+        advice.append(f"反复出错的词 {len(hard_words)} 个，优先在错题本专项重练。")
+    if not advice:
+        advice.append("各题型表现均衡，保持当前节奏并适当增加长难句翻译练习。")
+    if data["连续打卡天数"] >= 7:
+        spill = f"已连续学习 {data['连续打卡天数']} 天"
+    return {
+        "wordbook_id": wb,
+        "period": data["周期"],
+        "total_reviews": total,
+        "avg_accuracy": avg_acc,
+        "bottleneck": bottleneck,
+        "advice": advice,
+        "hardest_words": hard_words,
+        "streak": data["连续打卡天数"],
+        "weekly_total": total,
+        "mode_breakdown": data["分题型表现"],
+        "note": spill or "",
+        "engine": "rule",
+    }
+
+
+def rule_report_markdown(diag: dict) -> str:
+    lines = [
+        f"## 学习诊断（{diag['period']}）",
+        "",
+        f"- 近七天作答：{diag['total_reviews']} 次"
+        + (f"，平均正确率 {diag['avg_accuracy']}%" if diag["avg_accuracy"] is not None else ""),
+        f"- 连续打卡：{diag['streak']} 天",
+        f"- 主要瓶颈：{diag['bottleneck']}",
+        "",
+        "### 分题型",
+    ]
+    for m in diag["mode_breakdown"]:
+        lines.append(
+            f"- {m['label']}：{m['count']} 次，正确率 {m['accuracy']}%，平均 {m['avg_seconds']}s"
+        )
+    if diag["hardest_words"]:
+        lines.append("")
+        lines.append("### 反复出错的词")
+        lines.append("、".join(diag["hardest_words"]))
+    lines.append("")
+    lines.append("### 下一步建议")
+    for a in diag["advice"]:
+        lines.append(f"- {a}")
+    return "\n".join(lines)
+
+
+def export_learning_report(wordbook_id: str | None = None) -> str:
+    wb = wordbook_id or db.get_setting("active_wordbook", "kaoyan-5500")
+    diag = rule_diagnosis(wb)
+    parts = [rule_report_markdown(diag)]
+    ov = analytics.overview(wb)
+    parts.append("\n## 掌握度分布\n")
+    for b in ov["bands"]:
+        parts.append(f"- {b['label']}：{b['count']}")
+    parts.append(f"\n## 统计范围\n\n- 词本：{wb}\n- 导出时间：{db.local_date()}\n")
+    return "\n".join(parts)
+
+
+def recent_activity_summary(days: int = 7) -> dict:
+    """对话/反馈共用的轻量摘要，避免把整库数据交给模型。"""
+    act = analytics.daily_activity(days)
+    total = sum(d["reviews"] for d in act)
+    wrong = sum(d["wrong"] for d in act)
+    return {
+        "days": days,
+        "reviews": total,
+        "wrong": wrong,
+        "accuracy": round((total - wrong) / total * 100, 1) if total else None,
+        "active_days": sum(1 for d in act if d["reviews"] > 0),
+        "today": act[-1] if act else None,
+    }

@@ -1,0 +1,5 @@
+-r requirements.txt
+pytest>=9.0
+pyinstaller>=6.0
+pillow>=10.0
+edge-tts>=7.0

@@ -1,0 +1,46 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Check tag matches app version
+        shell: pwsh
+        run: |
+          $line = Select-String -Path "app\core\config.py" -Pattern '^APP_VERSION = "([^"]+)"'
+          if (-not $line) { throw "APP_VERSION not found" }
+          $ver = $line.Matches[0].Groups[1].Value
+          if ("v$ver" -ne "${{ github.ref_name }}") {
+            throw "Tag ${{ github.ref_name }} does not match APP_VERSION $ver"
+          }
+      - name: Build
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+          python scripts/build_desktop.py
+      - name: Zip artifact
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\Tidelex\*" -DestinationPath "Tidelex-windows.zip" -Force
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Tidelex-windows.zip
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
