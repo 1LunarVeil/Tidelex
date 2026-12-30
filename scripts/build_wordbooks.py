@@ -438,7 +438,17 @@ def report(book: dict, sample: int) -> None:
               f"{e['trans'][0][:38]}")
 
 
+def _ensure_utf8_stdout() -> None:
+    """Windows 英文版控制台默认 cp1252，中文日志会直接抛 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main() -> None:
+    _ensure_utf8_stdout()
     ap = argparse.ArgumentParser()
     ap.add_argument("--report", action="store_true", help="打印统计与抽样")
     ap.add_argument("--limit", type=int, default=10, help="每本抽样条数")

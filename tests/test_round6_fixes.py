@@ -526,3 +526,30 @@ class TestRoleModelOverridePreserved:
             })
             assert r.status_code == 400
             assert c.get("/api/providers").json()["roles"] == before
+
+
+class TestScriptsCp1252Console:
+    """英文版 Windows 控制台（cp1252）下脚本不应因中文日志崩溃。"""
+
+    @pytest.mark.parametrize(
+        "script", ["scripts/build_desktop.py", "scripts/fetch_ecdict.py", "scripts/build_wordbooks.py"]
+    )
+    def test_script_reconfigures_stdout(self, script):
+        root = Path(__file__).resolve().parents[1]
+        text = (root / script).read_text(encoding="utf-8")
+        assert "_ensure_utf8_stdout" in text, script
+        assert 'reconfigure(encoding="utf-8"' in text, script
+
+    @pytest.mark.parametrize(
+        "script", ["scripts/build_desktop.py", "scripts/fetch_ecdict.py", "scripts/build_wordbooks.py"]
+    )
+    def test_script_help_survives_cp1252(self, script):
+        import os
+        import subprocess
+        root = Path(__file__).resolve().parents[1]
+        env = dict(os.environ, PYTHONIOENCODING="cp1252")
+        r = subprocess.run(
+            [sys.executable, str(root / script), "--help"],
+            cwd=str(root), env=env, capture_output=True, timeout=60,
+        )
+        assert r.returncode == 0, r.stderr.decode("utf-8", "replace")

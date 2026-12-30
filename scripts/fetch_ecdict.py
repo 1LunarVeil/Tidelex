@@ -193,7 +193,17 @@ def extract() -> bool:
     return True
 
 
+def _ensure_utf8_stdout() -> None:
+    """Windows 英文版控制台默认 cp1252，中文日志会直接抛 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main() -> None:
+    _ensure_utf8_stdout()
     ap = argparse.ArgumentParser()
     ap.add_argument("--manual", action="store_true", help="只打印手工下载说明")
     args = ap.parse_args()

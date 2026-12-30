@@ -316,7 +316,17 @@ def write_checksums(files: list[Path]) -> Path:
     return out
 
 
+def _ensure_utf8_stdout() -> None:
+    """Windows 英文版 CI 默认 cp1252，中文日志会直接抛 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main() -> None:
+    _ensure_utf8_stdout()
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-web", action="store_true", help="跳过前端构建（仍要求 web/dist 存在）")
     ap.add_argument("--skip-icon", action="store_true", help="跳过图标生成")
