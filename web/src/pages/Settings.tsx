@@ -91,6 +91,8 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
   const [showLogs, setShowLogs] = useState(false)
   const [budget, setBudget] = useState<BudgetState | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
+  const savedCaRef = useRef('')
+  const savedRoleModelsRef = useRef<Record<string, string>>({})
 
   const load = useCallback(async () => {
     // 各接口独立加载：某个接口失败（如 TTS 状态枚举慢/失败）不拖垮整个设置页
@@ -99,10 +101,14 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
       api.aiLogs(40), api.budget(),
     ])
     const errs: string[] = []
-    if (s.status === 'fulfilled') setSettings(s.value)
-    else errs.push('设置')
-    if (p.status === 'fulfilled') setProviders(p.value)
-    else errs.push('AI 端点')
+    if (s.status === 'fulfilled') {
+      setSettings(s.value)
+      savedCaRef.current = s.value.custom_ca_file || ''
+    } else errs.push('设置')
+    if (p.status === 'fulfilled') {
+      setProviders(p.value)
+      savedRoleModelsRef.current = { ...(p.value.role_models || {}) }
+    } else errs.push('AI 端点')
     if (v.status === 'fulfilled') {
       setVoices(v.value.presets)
       setTtsStatus(v.value.status)
@@ -123,12 +129,24 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
     setTimeout(() => setMsg(''), 3000)
   }
 
+  const saveNumber = (key: string, raw: string, lo: number, hi: number, label: string) => {
+    const text = String(raw ?? '').trim()
+    const num = Number(text)
+    if (!text || !Number.isFinite(num) || num < lo || num > hi) {
+      setErr(`${label}应在 ${lo}–${hi} 之间`)
+      load()
+      return
+    }
+    save({ [key]: String(Math.round(num)) })
+  }
+
   const save = async (patch: Record<string, string>) => {
     setBusy(true)
     setErr('')
     try {
       const next = await api.saveSettings(patch)
       setSettings(next)
+      if ('custom_ca_file' in patch) savedCaRef.current = next.custom_ca_file || ''
       onSettingsSaved(next)
       flash('已保存')
     } catch (e) {
@@ -209,10 +227,14 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
       if (draft.isNew || draft.api_key) {
         body.api_key = draft.api_key
       }
-      await api.saveProvider(body)
+      const res = await api.saveProvider(body)
       setDraft(null)
       await load()
-      flash('端点已保存')
+      if (res.key_cleared) {
+        flash('端点已保存；Base URL/类型已变更，原 API Key 已清空，请重新填写 Key')
+      } else {
+        flash('端点已保存')
+      }
     } catch (e) {
       setErr(e instanceof Error ? e.message : '保存失败')
     } finally {
@@ -221,13 +243,18 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
   }
 
   const deleteProvider = async (p: Provider) => {
+    if (busy) return
     if (!confirm(`删除端点「${p.label || p.name}」？`)) return
+    setBusy(true)
+    setErr('')
     try {
       await api.deleteProvider(p.name)
       await load()
       flash('端点已删除')
     } catch (e) {
       setErr(e instanceof Error ? e.message : '删除失败')
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -343,7 +370,7 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
             </button>
             <button className="btn sm" onClick={() => openEdit(p)}>编辑</button>
             <button className="btn sm" disabled={busy} onClick={() => assignAll(p.name)}>一键分配</button>
-            <button className="btn sm ghost" onClick={() => deleteProvider(p)}>删除</button>
+            <button className="btn sm ghost" disabled={busy} onClick={() => deleteProvider(p)}>删除</button>
           </div>
         </div>
 
@@ -385,7 +412,7 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
         <div className="card-title">AI 设置引导</div>
         <div className="note" style={{ lineHeight: 1.9 }}>
           <strong>本地模型：</strong>启动 LM Studio / llama.cpp / Ollama → 添加或选择本地端点 → 读取模型 → 测试全部 → 分配角色。<br />
-          <strong>云端 / 网关：</strong>添加云端端点（可选模板）→ 填 Base URL 与 API Key → 读取模型或手填模型名 → 测试连接 → 分配角色。<br />
+          <strong>云端 / 网关：</strong>添加云端端点（可选模板）→ 填 Base URL 与 API Key → 读取模型或手填模型名 → 测试全部 → 分配角色。<br />
           不配置 AI 也可完整使用：规则判分、智能计划、错题本、离线听写全部可用。
         </div>
         <div className="row" style={{ marginTop: 10, flexWrap: 'wrap' }}>
@@ -427,9 +454,20 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
         <div className="list">
           {cloudProviders.map(renderProvider)}
           {cloudProviders.length === 0 && (
-            <div className="list-item"><span className="note">未配置云端端点。API Key 加密保存，界面仅显示掩码。</span></div>
+            <div className="list-item">
+              <span className="note">
+                {sys?.key_store_secure === false
+                  ? '未配置云端端点。当前系统不支持 Windows DPAPI，API Key 仅做编码存储，不建议保存真实密钥。'
+                  : '未配置云端端点。API Key 加密保存，界面仅显示掩码。'}
+              </span>
+            </div>
           )}
         </div>
+        {sys?.key_store_secure === false && (
+          <div className="alert warn" style={{ marginTop: 10 }}>
+            当前平台未使用 Windows DPAPI，API Key 仅做 Base64 编码存储，不具备加密保护。
+          </div>
+        )}
       </div>
 
       {/* ---- 角色分工 ---- */}
@@ -454,9 +492,19 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
               <div className="row">
                 <select
                   value={cur}
+                  disabled={busy}
                   onChange={async (e) => {
-                    await api.setRole(r.key, e.target.value, '')
-                    await load()
+                    setBusy(true)
+                    setErr('')
+                    try {
+                      // 不传 model：切换端点时保留已有模型覆盖（需要清空可在右侧输入框删除）
+                      await api.setRole(r.key, e.target.value)
+                      await load()
+                    } catch (ex) {
+                      setErr(ex instanceof Error ? ex.message : '保存角色失败')
+                    } finally {
+                      setBusy(false)
+                    }
                   }}
                 >
                   <option value="">（自动）</option>
@@ -474,8 +522,21 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
                     role_models: { ...(providers?.role_models || {}), [r.key]: e.target.value },
                   })}
                   onBlur={async (e) => {
-                    await api.setRole(r.key, cur, e.target.value.trim())
-                    await load()
+                    const next = e.target.value.trim()
+                    // 与服务器已保存值比较（onChange 已同步更新 modelOverride，不能拿它判断）
+                    const saved = savedRoleModelsRef.current[r.key] || ''
+                    if (next === saved.trim()) return
+                    setBusy(true)
+                    setErr('')
+                    try {
+                      await api.setRole(r.key, cur, next)
+                      await load()
+                    } catch (ex) {
+                      setErr(ex instanceof Error ? ex.message : '保存模型覆盖失败')
+                      await load()
+                    } finally {
+                      setBusy(false)
+                    }
                   }}
                 />
               </div>
@@ -513,7 +574,7 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
               min={0}
               value={settings.budget_daily_tokens || '0'}
               onChange={(e) => setSettings({ ...settings, budget_daily_tokens: e.target.value })}
-              onBlur={() => save({ budget_daily_tokens: settings.budget_daily_tokens || '0' })}
+              onBlur={() => saveNumber('budget_daily_tokens', settings.budget_daily_tokens || '0', 0, 10000000, '每日 token 上限')}
             />
           </div>
           <div className="field">
@@ -524,7 +585,7 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
               step="0.01"
               value={settings.budget_daily_cost || '0'}
               onChange={(e) => setSettings({ ...settings, budget_daily_cost: e.target.value })}
-              onBlur={() => save({ budget_daily_cost: settings.budget_daily_cost || '0' })}
+              onBlur={() => saveNumber('budget_daily_cost', settings.budget_daily_cost || '0', 0, 1000000, '每日费用上限')}
             />
           </div>
         </div>
@@ -539,9 +600,13 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
             <input
               type="text"
               className="mono"
-              defaultValue={settings.custom_ca_file || ''}
-              placeholder="例如 C:\\certs\\gateway-ca.pem"
-              onBlur={(e) => save({ custom_ca_file: e.target.value.trim() })}
+              value={settings.custom_ca_file || ''}
+              onChange={(e) => setSettings({ ...settings, custom_ca_file: e.target.value })}
+              placeholder="例如 C:\certs\gateway-ca.pem"
+              onBlur={(e) => {
+                const next = e.target.value.trim()
+                if (next !== (savedCaRef.current || '')) save({ custom_ca_file: next })
+              }}
             />
           </div>
           <div className="field" style={{ marginBottom: 0, maxWidth: 280 }}>
@@ -593,7 +658,20 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
             <button
               className="btn sm"
               style={{ marginTop: 10 }}
-              onClick={async () => { await api.clearAiLogs(); await load(); flash('日志已清空') }}
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true)
+                setErr('')
+                try {
+                  await api.clearAiLogs()
+                  await load()
+                  flash('日志已清空')
+                } catch (ex) {
+                  setErr(ex instanceof Error ? ex.message : '清空失败')
+                } finally {
+                  setBusy(false)
+                }
+              }}
             >
               清空日志
             </button>
@@ -689,10 +767,10 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
             <input
               type="number"
               min={0}
-              max={300}
-              value={settings.new_per_day || '45'}
+              max={120}
+              value={settings.new_per_day ?? '45'}
               onChange={(e) => setSettings({ ...settings, new_per_day: e.target.value })}
-              onBlur={() => save({ new_per_day: settings.new_per_day || '45' })}
+              onBlur={() => saveNumber('new_per_day', settings.new_per_day || '', 0, 120, '每天新词上限')}
             />
           </div>
           <div className="field">
@@ -700,10 +778,10 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
             <input
               type="number"
               min={0}
-              max={600}
-              value={settings.review_per_day || '150'}
+              max={400}
+              value={settings.review_per_day ?? '150'}
               onChange={(e) => setSettings({ ...settings, review_per_day: e.target.value })}
-              onBlur={() => save({ review_per_day: settings.review_per_day || '150' })}
+              onBlur={() => saveNumber('review_per_day', settings.review_per_day || '', 0, 400, '每天复习上限')}
             />
           </div>
           <div className="field">
@@ -711,10 +789,10 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
             <input
               type="number"
               min={5}
-              max={600}
-              value={settings.daily_minutes || '60'}
+              max={240}
+              value={settings.daily_minutes ?? '60'}
               onChange={(e) => setSettings({ ...settings, daily_minutes: e.target.value })}
-              onBlur={() => save({ daily_minutes: settings.daily_minutes || '60' })}
+              onBlur={() => saveNumber('daily_minutes', settings.daily_minutes || '', 5, 240, '每日可用分钟')}
             />
           </div>
         </div>
@@ -733,9 +811,10 @@ export default function SettingsPage({ onSettingsSaved, onOpenHelp }: Props) {
             <input
               type="number"
               min={0}
-              value={settings.skip_below_rank || '1500'}
+              max={1000000}
+              value={settings.skip_below_rank ?? '1500'}
               onChange={(e) => setSettings({ ...settings, skip_below_rank: e.target.value })}
-              onBlur={() => save({ skip_below_rank: settings.skip_below_rank || '1500' })}
+              onBlur={() => saveNumber('skip_below_rank', settings.skip_below_rank ?? '', 0, 1000000, '跳过词频排名')}
             />
           </div>
         </div>

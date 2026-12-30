@@ -86,7 +86,9 @@ export default function TodayPage({ onStart, onOpenWordbank, onOpenPlan, wordboo
   }
 
   const noWork = data.total === 0
-  const allDone = data.due === 0 && data.unseen === 0
+  const todayNew = data.today_new ?? Math.min(data.unseen, data.new_per_day)
+  const todayReview = data.today_review ?? data.due
+  const allDone = data.total > 0 && todayReview === 0 && todayNew === 0
 
   return (
     <div className="page fade-in">
@@ -107,11 +109,11 @@ export default function TodayPage({ onStart, onOpenWordbank, onOpenPlan, wordboo
       <div className="card">
         <div className="grid-4" style={{ marginBottom: 18 }}>
           <div className="metric accent">
-            <span className="n">{data.due}</span>
-            <span className="l">待复习</span>
+            <span className="n">{todayReview}</span>
+            <span className="l">待复习{data.due > todayReview ? `（共 ${data.due} 到期）` : ''}</span>
           </div>
           <div className="metric">
-            <span className="n">{Math.min(data.unseen, data.new_per_day)}</span>
+            <span className="n">{todayNew}</span>
             <span className="l">今日新词</span>
           </div>
           <div className="metric">
@@ -130,8 +132,11 @@ export default function TodayPage({ onStart, onOpenWordbank, onOpenPlan, wordboo
         <div className="row" style={{ fontSize: 12, color: 'var(--muted)' }}>
           <span>已学 {data.learned} / {data.total}（{pct(data.progress)}）</span>
           <span style={{ textAlign: 'right' }}>
-            剩余 {data.projection.remaining} 词 · 按 {data.projection.new_per_day}/天 需{' '}
-            {data.projection.days_to_first_pass} 天
+            剩余可学 {data.projection.remaining} 词
+            {data.projection.remaining !== data.unseen ? '（不含已跳过的超基础词）' : ''}
+            {data.projection.paused || data.projection.days_to_first_pass === null
+              ? ' · 新词已暂停'
+              : ` · 按 ${data.projection.new_per_day}/天 需 ${data.projection.days_to_first_pass} 天`}
           </span>
         </div>
 
@@ -141,12 +146,18 @@ export default function TodayPage({ onStart, onOpenWordbank, onOpenPlan, wordboo
           disabled={noWork || allDone}
           onClick={onStart}
         >
-          {allDone ? '今天已经清空了' : '开始今天的练习'}
+          {allDone ? (data.due > todayReview ? '今日配额已完成' : '今天已经清空了') : '开始今天的练习'}
         </button>
 
         {allDone && !noWork && (
           <div className="note" style={{ marginTop: 10, textAlign: 'center' }}>
-            没有到期词，也没有新词了。可以查看复盘，或明天再来。
+            {data.pause_new && data.due === 0
+              ? '今日新词已暂停，也没有到期的复习词。可调整计划后继续。'
+              : data.due > todayReview
+                ? (plan?.focus === 'mistakes'
+                  ? `今日错题复习配额已完成（仍有 ${data.due} 个到期词，可调整学习重点或明天继续）。`
+                  : `今日复习配额已完成（仍有 ${data.due} 个到期词，可调整复习上限或明天继续）。`)
+                : '今天的新词与到期复习配额已完成。可以查看复盘，或明天再来。'}
           </div>
         )}
       </div>

@@ -65,6 +65,9 @@ export default function StudyPage({
   const pageRef = useRef<HTMLDivElement>(null)
   const onContextRef = useRef(onContext)
   const autoAudioRef = useRef(autoAudio)
+  const hintSeq = useRef(0)
+  const answerSeq = useRef(0)
+  const clientToken = useRef('')
   onContextRef.current = onContext
   autoAudioRef.current = autoAudio
 
@@ -110,6 +113,9 @@ export default function StudyPage({
       }
     }
     startedAt.current = Date.now()
+    hintSeq.current += 1
+    answerSeq.current += 1
+    clientToken.current = ''
     setInput('')
     setResult(null)
     setRevealed(false)
@@ -136,21 +142,28 @@ export default function StudyPage({
 
     setBusy(true)
     setError('')
+    const seq = answerSeq.current
+    if (!clientToken.current) {
+      clientToken.current = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    }
     try {
       const res = await api.answer({
         wordbook_id: wordbookId,
         word_id: item.word_id,
         mode: item.mode,
         answer: input.trim(),
-        elapsed_ms: Date.now() - startedAt.current,
+        elapsed_ms: Math.min(600_000, Math.max(0, Date.now() - startedAt.current)),
         self_rating: selfRating,
+        client_token: clientToken.current,
       })
+      if (seq !== answerSeq.current) return
       setResult(res)
       setRevealed(true)
       if (!res.correct && (item.mode === 'spell' || item.mode === 'dictation')) {
         say(item.headword)
       }
     } catch (e) {
+      if (seq !== answerSeq.current) return
       setError(e instanceof Error ? e.message : '提交失败')
     } finally {
       setBusy(false)
@@ -160,6 +173,7 @@ export default function StudyPage({
   const askHint = async () => {
     if (!item || hintBusy) return
     setHintBusy(true)
+    const seq = hintSeq.current
     try {
       const r = await api.hint({
         word: item.headword,
@@ -169,9 +183,12 @@ export default function StudyPage({
         attempt: input,
         hints_used: hintsUsed,
       })
+      // 题目已切换则丢弃迟到的提示
+      if (seq !== hintSeq.current) return
       setHint(`${r.hint}${r.reveal_first ? `（${r.reveal_first}…）` : ''}`)
       setHintsUsed((n) => n + 1)
     } catch (e) {
+      if (seq !== hintSeq.current) return
       setError(e instanceof Error ? e.message : '提示获取失败')
     } finally {
       setHintBusy(false)
@@ -194,9 +211,15 @@ export default function StudyPage({
   }
 
   const next = () => {
+    hintSeq.current += 1
+    answerSeq.current += 1
     setResult(null)
     setRevealed(false)
     setInput('')
+    setHint('')
+    setHintsUsed(0)
+    setFeedbackSent('')
+    setError('')
     if (index + 1 >= total) {
       onFinished()
       return
@@ -211,6 +234,8 @@ export default function StudyPage({
   }, [item, input])
 
   const onKeyDown = (e: React.KeyboardEvent) => {
+    // 中文输入法组合态按 Enter 是在选词，不能当提交/下一题
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return
     const target = e.target as HTMLElement | null
     const tag = target?.tagName || ''
     // 按钮/链接自己处理 Enter 点击，避免和这里重复触发（一次跳两题）
@@ -248,7 +273,7 @@ export default function StudyPage({
           <div className="big">没有要练的词</div>
           <div>
             {queueMode === 'mistakes'
-              ? '错题本是空的，继续保持。'
+              ? '没有可练的错题（错题本为空，或今日错题配额已完成）。'
               : queueMode === 'review'
                 ? '目前没有到期需要复习的词。'
                 : '可能是今天已经清空，或者词本还没导入。'}
@@ -309,7 +334,7 @@ export default function StudyPage({
               <div className="prompt-pos">{posLabel(item.pos)}</div>
             )}
             {!revealed && (
-              <div className="ipa" style={{ opacity: 0.55 }}>
+              <div className="ipa">
                 提示：{item.headword.length} 个字母
                 {item.headword.includes(' ') && '（含空格）'}
               </div>
@@ -460,7 +485,7 @@ export default function StudyPage({
                 >
                   {busy ? <><span className="spin" />判分中</> : '提交'}
                 </button>
-                <button className="btn" style={{ flex: 1 }} disabled={busy} onClick={askHint}>
+                <button className="btn" style={{ flex: 1 }} disabled={busy || hintBusy} onClick={askHint}>
                   {hintBusy ? <><span className="spin" />想提示</> : 'AI 帮我想'}
                 </button>
                 <button className="btn" style={{ flex: 1 }} disabled={busy} onClick={() => setRevealed(true)}>

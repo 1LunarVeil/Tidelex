@@ -28,6 +28,18 @@ jobs:
           if ("v$ver" -ne "${{ github.ref_name }}") {
             throw "Tag ${{ github.ref_name }} does not match APP_VERSION $ver"
           }
+          $pkg = Get-Content "web\package.json" -Raw | ConvertFrom-Json
+          if ($pkg.version -ne $ver) { throw "web/package.json version $($pkg.version) != APP_VERSION $ver" }
+          $vi = Get-Content "version_info.txt" -Raw
+          if ($vi -notmatch [regex]::Escape($ver)) { throw "version_info.txt does not match APP_VERSION $ver" }
+      - name: Run tests before publishing
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+          python -m pytest tests/ -q
+        env:
+          ET_NO_DIALOG: "1"
       - name: Install Inno Setup
         shell: pwsh
         run: |
@@ -35,8 +47,6 @@ jobs:
       - name: Build
         shell: pwsh
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-dev.txt
           python scripts/build_desktop.py
       - name: Smoke test exe and portable zip
         shell: pwsh
@@ -54,9 +64,11 @@ jobs:
           $psi.EnvironmentVariables["ET_NO_DIALOG"] = "1"
           $psi.EnvironmentVariables["ET_READY_FILE"] = $ready
           $proc = [System.Diagnostics.Process]::Start($psi)
-          $stdout = $proc.StandardOutput.ReadToEnd()
-          $stderr = $proc.StandardError.ReadToEnd()
+          $outTask = $proc.StandardOutput.ReadToEndAsync()
+          $errTask = $proc.StandardError.ReadToEndAsync()
           if (-not $proc.WaitForExit(60000)) { $proc.Kill(); throw "Smoke test timed out" }
+          $stdout = $outTask.GetAwaiter().GetResult()
+          $stderr = $errTask.GetAwaiter().GetResult()
           $stdout | Out-Host
           if ($proc.ExitCode -ne 0) { throw "Smoke test failed ($($proc.ExitCode)): $stderr" }
           if (-not (Test-Path $ready)) { throw "Smoke test did not write ready file" }
@@ -78,9 +90,11 @@ jobs:
           $psi.EnvironmentVariables["ET_NO_DIALOG"] = "1"
           $psi.EnvironmentVariables["ET_READY_FILE"] = $ready
           $proc = [System.Diagnostics.Process]::Start($psi)
-          $stdout = $proc.StandardOutput.ReadToEnd()
-          $stderr = $proc.StandardError.ReadToEnd()
+          $outTask = $proc.StandardOutput.ReadToEndAsync()
+          $errTask = $proc.StandardError.ReadToEndAsync()
           if (-not $proc.WaitForExit(60000)) { $proc.Kill(); throw "Smoke test timed out" }
+          $stdout = $outTask.GetAwaiter().GetResult()
+          $stderr = $errTask.GetAwaiter().GetResult()
           $stdout | Out-Host
           if ($proc.ExitCode -ne 0) { throw "Smoke test failed ($($proc.ExitCode)): $stderr" }
           if (-not (Test-Path $ready)) { throw "Smoke test did not write ready file" }
@@ -108,9 +122,11 @@ jobs:
           $psi.EnvironmentVariables["ET_NO_DIALOG"] = "1"
           $psi.EnvironmentVariables["ET_READY_FILE"] = $ready
           $proc = [System.Diagnostics.Process]::Start($psi)
-          $stdout = $proc.StandardOutput.ReadToEnd()
-          $stderr = $proc.StandardError.ReadToEnd()
+          $outTask = $proc.StandardOutput.ReadToEndAsync()
+          $errTask = $proc.StandardError.ReadToEndAsync()
           if (-not $proc.WaitForExit(60000)) { $proc.Kill(); throw "Smoke test timed out" }
+          $stdout = $outTask.GetAwaiter().GetResult()
+          $stderr = $errTask.GetAwaiter().GetResult()
           $stdout | Out-Host
           if ($proc.ExitCode -ne 0) { throw "Smoke test failed ($($proc.ExitCode)): $stderr" }
           if (-not (Test-Path $ready)) { throw "Smoke test did not write ready file" }
@@ -118,6 +134,32 @@ jobs:
           Start-Process -FilePath $uninst -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait
           if (Test-Path "$installDir\Tidelex.exe") { throw "Uninstall did not remove Tidelex.exe" }
           if (-not (Test-Path (Join-Path $dataDir "keep-me.txt"))) { throw "Uninstall deleted personal data" }
+      - name: Verify setup silent abort paths
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path "app\core\config.py" -Pattern '^APP_VERSION = "([^"]+)"').Matches[0].Groups[1].Value
+          $setup = "dist\installer\Tidelex-Setup-$ver-x64.exe"
+          $dataDir = Join-Path $env:LOCALAPPDATA "Tidelex"
+          # 1) 静默安装 /DIR 指向个人数据目录子目录：必须拒绝且不写文件（退出码非 0）
+          $badDir = Join-Path $dataDir "install-probe"
+          $p1 = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=$badDir" -PassThru -Wait
+          if ($p1.ExitCode -eq 0) { throw "Setup accepted /DIR inside personal data dir" }
+          if (Test-Path "$badDir\Tidelex.exe") { throw "Setup installed into personal data dir" }
+          # 2) 应用运行中（命名互斥量已创建并持有）：静默安装必须中止并返回退出码 7
+          #    New-Object 构造出的 Mutex 不归当前线程所有，调用 ReleaseMutex() 会抛异常；
+          #    用 WaitOne(0) 取得所有权，finally 中仅在确实持有时释放，再 Dispose。
+          $mutex = [System.Threading.Mutex]::new($false, "Global\TidelexSingleInstance_v1")
+          $owned = $false
+          $abortDir = Join-Path $env:LOCALAPPDATA "Programs\TidelexAbortTest"
+          try {
+            $owned = $mutex.WaitOne(0)
+            $p2 = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=$abortDir" -PassThru -Wait
+          } finally {
+            if ($owned) { $mutex.ReleaseMutex() }
+            $mutex.Dispose()
+          }
+          if ($p2.ExitCode -ne 7) { throw "Silent install while running should exit 7, got $($p2.ExitCode)" }
+          if (Test-Path "$abortDir\Tidelex.exe") { throw "Setup installed while app was running" }
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:

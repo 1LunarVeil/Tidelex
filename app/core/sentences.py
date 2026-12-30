@@ -130,14 +130,6 @@ def split_sentences(text: str) -> list[str]:
     return [s for s in (_clean(s) for s in out) if s and len(s) >= 8]
 
 
-def _looks_complete(s: str) -> bool:
-    """粗判一句话是否说完：有主语样子的成分 + 至少 4 个词 + 以标点收尾。"""
-    words = s.split()
-    if len(words) < 4:
-        return False
-    return bool(re.search(r'[.!?"\')\]]$', s.strip()))
-
-
 def _clean(s: str) -> str:
     s = re.sub(r"\s+", " ", s).strip()
     s = re.sub(r"^[\-\u2022\d]+[.)]\s*", "", s)   # 去掉行首编号 "1." "• "
@@ -348,14 +340,19 @@ def get_sentence(sentence_id: int) -> dict | None:
 
 
 def delete_sentences(ids: list[int]) -> int:
+    """逐条按主键删除（固定 SQL，不拼接 IN 占位符）。"""
     if not ids:
         return 0
+    removed = 0
     with db.get_db() as conn:
-        placeholders = ",".join("?" * len(ids))
-        cur = conn.execute(
-            f"DELETE FROM sentences WHERE id IN ({placeholders})", ids
-        )
-        return cur.rowcount
+        for sid in ids:
+            try:
+                key = int(sid)
+            except (TypeError, ValueError):
+                continue
+            cur = conn.execute("DELETE FROM sentences WHERE id = ?", (key,))
+            removed += cur.rowcount
+    return removed
 
 
 def sources() -> list[dict]:
@@ -395,14 +392,16 @@ def record_practice(
             "SELECT practice_count, best_score FROM sentences WHERE id = ?",
             (sentence_id,),
         ).fetchone()
+        practice_count = 0
         if row:
             best = row["best_score"]
             new_best = score if best is None else max(best, score)
+            practice_count = int(row["practice_count"] or 0) + 1
             conn.execute(
                 """UPDATE sentences SET practice_count = ?, best_score = ?,
                                         last_practiced = ?
                    WHERE id = ?""",
-                (row["practice_count"] + 1, new_best, now, sentence_id),
+                (practice_count, new_best, now, sentence_id),
             )
         history = conn.execute(
             """SELECT score, created_at FROM sentence_practice
@@ -411,6 +410,7 @@ def record_practice(
         ).fetchall()
     return {
         "history": [{"score": h["score"], "at": h["created_at"]} for h in history],
+        "practice_count": practice_count,
     }
 
 
@@ -481,7 +481,7 @@ def stats() -> dict:
         "total": int(row["total"] or 0),
         "untranslated": int(row["no_zh"] or 0),
         "practiced": int(row["practiced"] or 0),
-        "avg_best": round(row["avg_best"], 1) if row["avg_best"] else None,
+        "avg_best": round(row["avg_best"], 1) if row["avg_best"] is not None else None,
         "by_level": {r["level"]: r["n"] for r in by_level},
     }
 

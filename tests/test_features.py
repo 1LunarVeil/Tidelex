@@ -18,8 +18,6 @@ def _client(tmp_path, monkeypatch, desktop: bool = False, token: str = ""):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "WORDBOOK_DIR", tmp_path / "wordbooks")
     monkeypatch.setattr(config, "TTS_DIR", tmp_path / "tts")
-    monkeypatch.setattr(config, "RECORD_DIR", tmp_path / "recordings")
-    monkeypatch.setattr(config, "MODEL_DIR", tmp_path / "models")
     monkeypatch.setattr(config, "SCHEMA_PATH", schema)
     monkeypatch.setattr(dbmod.config, "DB_PATH", tmp_path / "test.db")
     monkeypatch.setattr(dbmod.config, "SCHEMA_PATH", schema)
@@ -59,8 +57,11 @@ class TestDesktopAuth:
             r = c.get("/auth/session?token=tok-abc", follow_redirects=False)
             assert r.status_code == 302
             assert "et_session" in (r.headers.get("set-cookie") or "")
-            r = c.get("/auth/session?token=bad", follow_redirects=False)
-            assert r.status_code == 401
+            # 已持有效 cookie 时，坏的 token/code 仍回到首页（不再返回 401 JSON）
+            assert c.get("/auth/session?token=bad", follow_redirects=False).status_code == 302
+            # 未持 cookie 的客户端使用坏 token 必须 401
+            c.cookies.clear()
+            assert c.get("/auth/session?token=bad", follow_redirects=False).status_code == 401
             # 生产模式关闭 docs/openapi
             assert c.get("/docs").status_code == 404
             assert c.get("/openapi.json").status_code == 404
@@ -158,8 +159,8 @@ class TestMigrations:
         monkeypatch.setattr(config, "SCHEMA_PATH", schema)
         monkeypatch.setattr(dbmod.config, "SCHEMA_PATH", schema)
         monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-        for name in ("WORDBOOK_DIR", "ECDICT_DIR", "TTS_DIR", "RECORD_DIR",
-                     "MODEL_DIR", "LOG_DIR", "WEBVIEW_DIR"):
+        for name in ("WORDBOOK_DIR", "ECDICT_DIR", "TTS_DIR",
+                     "LOG_DIR", "WEBVIEW_DIR"):
             monkeypatch.setattr(config, name, tmp_path / name.lower())
         dbmod.init_db()
 
@@ -192,7 +193,7 @@ class TestBackupV2:
             sid = c.get("/api/sentences").json()["items"][0]["id"]
             c.patch(f"/api/sentences/{sid}", json={"favorite": True})
             snap = c.get("/api/backup").json()
-            assert snap["version"] == 2 and snap["schema_version"] == 10
+            assert snap["version"] == 2 and snap["schema_version"] == 14
             assert len(snap["tables"]["sentences"]) == 1
             assert snap["tables"]["sentences"][0]["favorite"] == 1
             r = c.post("/api/backup/restore", json=snap)
@@ -356,12 +357,13 @@ class TestPlanAdjust:
             assert st["diagnosis"]["advice"]
 
     def test_exam_record_flow_updates_stats_and_report(self, tmp_path, monkeypatch):
+        from app.core import db as dbmod
         c = _client(tmp_path, monkeypatch)
         with c:
             r = c.post("/api/exams", json={
                 "qtype": "阅读理解", "total": 20, "correct": 8,
                 "causes": ["词汇不认识", "长难句没读懂"], "note": "错在定位",
-                "paper": "2024 英一 Text1", "exam_date": "2026-12-20",
+                "paper": "2024 英一 Text1", "exam_date": dbmod.local_date(),
             })
             assert r.status_code == 200
             st = c.get("/api/stats").json()

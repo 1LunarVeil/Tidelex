@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import type { Adjustment, DailyPlan, FocusMode } from '../types'
 import { COPY } from '../copy'
@@ -31,7 +31,7 @@ export default function PlanPage({ onStart, onOpenSentences, onChanged }: Props)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const [msg, setMsg] = useState('')
-  const [minutes, setMinutes] = useState(60)
+  const [minutes, setMinutes] = useState<number | ''>(60)
   const [mood, setMood] = useState<number | null>(null)
   const [note, setNote] = useState('')
   const [adjustments, setAdjustments] = useState<Adjustment[]>([])
@@ -39,11 +39,13 @@ export default function PlanPage({ onStart, onOpenSentences, onChanged }: Props)
   const [maxPerDay, setMaxPerDay] = useState(2)
   const [pending, setPending] = useState<Adjustment | null>(null)
   // 手动制定计划
-  const [newPerDay, setNewPerDay] = useState(45)
-  const [reviewPerDay, setReviewPerDay] = useState(150)
-  const [dailyMinutes, setDailyMinutes] = useState(60)
+  const [newPerDay, setNewPerDay] = useState<number | ''>(45)
+  const [reviewPerDay, setReviewPerDay] = useState<number | ''>(150)
+  const [dailyMinutes, setDailyMinutes] = useState<number | ''>(60)
   const [focus, setFocus] = useState<FocusMode>('mixed')
   const [pauseNew, setPauseNew] = useState(false)
+  const [formDirty, setFormDirty] = useState(false)
+  const loadedOnce = useRef(false)
 
   const applyPlanToForm = (p: DailyPlan) => {
     setNewPerDay(p.new_per_day)
@@ -51,14 +53,20 @@ export default function PlanPage({ onStart, onOpenSentences, onChanged }: Props)
     setDailyMinutes(p.available_minutes)
     setFocus(p.focus)
     setPauseNew(Boolean(p.pause_new))
+    setFormDirty(false)
   }
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (applyForm = false) => {
     try {
       const [p, a] = await Promise.all([api.planToday(), api.adjustments()])
       setPlan(p)
-      applyPlanToForm(p)
-      if (p.available_minutes) setMinutes(p.available_minutes)
+      // 只在首次加载、保存成功或确认调整后回填表单，避免覆盖未保存输入
+      const first = !loadedOnce.current
+      if (first || applyForm) {
+        applyPlanToForm(p)
+        if (p.available_minutes) setMinutes(p.available_minutes)
+      }
+      loadedOnce.current = true
       setAdjustments(a.items)
       setUsedToday(a.used_today)
       setMaxPerDay(a.max_per_day)
@@ -74,21 +82,30 @@ export default function PlanPage({ onStart, onOpenSentences, onChanged }: Props)
   }, [load])
 
   const saveManual = async () => {
+    if (typeof newPerDay !== 'number' || !Number.isFinite(newPerDay) || newPerDay < 0 || newPerDay > 120) {
+      setErr('每天新词上限应在 0–120 之间'); return
+    }
+    if (typeof reviewPerDay !== 'number' || !Number.isFinite(reviewPerDay) || reviewPerDay < 0 || reviewPerDay > 400) {
+      setErr('每天复习上限应在 0–400 之间'); return
+    }
+    if (typeof dailyMinutes !== 'number' || !Number.isFinite(dailyMinutes) || dailyMinutes < 5 || dailyMinutes > 240) {
+      setErr('每日可用分钟应在 5–240 之间'); return
+    }
     setBusy(true)
     setErr('')
     setMsg('')
     try {
       const p = await api.savePlan({
-        new_per_day: newPerDay,
-        review_per_day: reviewPerDay,
-        daily_minutes: dailyMinutes,
+        new_per_day: Math.round(newPerDay),
+        review_per_day: Math.round(reviewPerDay),
+        daily_minutes: Math.round(dailyMinutes),
         focus,
         pause_new: pauseNew,
       })
       setPlan(p)
       applyPlanToForm(p)
       setMsg('计划已保存，今日任务已按新节奏重新计算。')
-      await load()
+      await load(true)
       onChanged()
     } catch (e) {
       setErr(e instanceof Error ? e.message : '保存失败')
@@ -98,6 +115,9 @@ export default function PlanPage({ onStart, onOpenSentences, onChanged }: Props)
   }
 
   const submit = async () => {
+    if (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes < 5 || minutes > 600) {
+      setErr('今天可用分钟应在 5–600 之间'); return
+    }
     setBusy(true)
     setErr('')
     setMsg('')
@@ -105,7 +125,7 @@ export default function PlanPage({ onStart, onOpenSentences, onChanged }: Props)
       const adj = await api.submitFeedback({
         content: note.trim(),
         mood,
-        available_minutes: minutes,
+        available_minutes: Math.round(minutes),
         source: 'checkin',
       })
       if (adj.need_adjust === false) {
@@ -131,7 +151,7 @@ export default function PlanPage({ onStart, onOpenSentences, onChanged }: Props)
       await api.confirmAdjustment(id)
       setMsg('计划已调整并生效')
       setPending(null)
-      await load()
+      await load(true)
       onChanged()
     } catch (e) {
       setErr(e instanceof Error ? e.message : '操作失败')
@@ -160,7 +180,8 @@ export default function PlanPage({ onStart, onOpenSentences, onChanged }: Props)
     try {
       await api.rollbackAdjustment(id)
       setMsg('已撤销此次调整，计划恢复原样')
-      await load()
+      // 表单有未保存修改时不回填，避免撤销操作覆盖用户正在编辑的内容
+      await load(!formDirty)
       onChanged()
     } catch (e) {
       setErr(e instanceof Error ? e.message : '撤销失败')
@@ -174,7 +195,7 @@ export default function PlanPage({ onStart, onOpenSentences, onChanged }: Props)
       <div className="page">
         <div className="empty">
           {err ? <div className="alert err">{err}</div> : <><span className="spin" />生成今日计划…</>}
-          {err && <button className="btn" onClick={load}>重试</button>}
+          {err && <button className="btn" onClick={() => load(true)}>重试</button>}
         </div>
       </div>
     )
@@ -228,7 +249,12 @@ export default function PlanPage({ onStart, onOpenSentences, onChanged }: Props)
                 {t.count} {t.unit} · 约 {t.estimate_min} 分钟
               </span>
               {t.key === 'review' && t.count > 0 && (
-                <button className="btn sm" onClick={() => onStart('review')}>开始复习</button>
+                <button
+                  className="btn sm"
+                  onClick={() => onStart(plan.focus === 'mistakes' && t.label === '复习错题' ? 'mistakes' : 'review')}
+                >
+                  {plan.focus === 'mistakes' && t.label === '复习错题' ? '开始重练' : '开始复习'}
+                </button>
               )}
               {t.key === 'new' && t.count > 0 && (
                 <button className="btn sm pri" onClick={() => onStart('mixed')}>开始新词</button>
@@ -267,7 +293,7 @@ export default function PlanPage({ onStart, onOpenSentences, onChanged }: Props)
               min={0}
               max={120}
               value={newPerDay}
-              onChange={(e) => setNewPerDay(Number(e.target.value))}
+              onChange={(e) => { setNewPerDay(e.target.value === '' ? '' : Number(e.target.value)); setFormDirty(true) }}
             />
           </div>
           <div className="field">
@@ -277,7 +303,7 @@ export default function PlanPage({ onStart, onOpenSentences, onChanged }: Props)
               min={0}
               max={400}
               value={reviewPerDay}
-              onChange={(e) => setReviewPerDay(Number(e.target.value))}
+              onChange={(e) => { setReviewPerDay(e.target.value === '' ? '' : Number(e.target.value)); setFormDirty(true) }}
             />
           </div>
           <div className="field">
@@ -287,7 +313,7 @@ export default function PlanPage({ onStart, onOpenSentences, onChanged }: Props)
               min={5}
               max={240}
               value={dailyMinutes}
-              onChange={(e) => setDailyMinutes(Number(e.target.value))}
+              onChange={(e) => { setDailyMinutes(e.target.value === '' ? '' : Number(e.target.value)); setFormDirty(true) }}
             />
           </div>
         </div>
@@ -299,7 +325,7 @@ export default function PlanPage({ onStart, onOpenSentences, onChanged }: Props)
                 key={f.value}
                 className={`chip ${focus === f.value ? 'on' : ''}`}
                 title={f.desc}
-                onClick={() => setFocus(f.value)}
+                onClick={() => { setFocus(f.value); setFormDirty(true) }}
               >
                 {f.label}
               </button>
@@ -314,7 +340,7 @@ export default function PlanPage({ onStart, onOpenSentences, onChanged }: Props)
             <input
               type="checkbox"
               checked={pauseNew}
-              onChange={(e) => setPauseNew(e.target.checked)}
+              onChange={(e) => { setPauseNew(e.target.checked); setFormDirty(true) }}
               style={{ width: 'auto' }}
             />
             暂停新词（只复习到期词与错题）
@@ -323,6 +349,7 @@ export default function PlanPage({ onStart, onOpenSentences, onChanged }: Props)
         <button className="btn pri" disabled={busy} onClick={saveManual}>
           {busy ? <><span className="spin" />保存中</> : '保存并应用计划'}
         </button>
+        {formDirty && <span className="note" style={{ marginLeft: 10 }}>有未保存的修改</span>}
       </div>
 
       <div className="card">
@@ -339,7 +366,7 @@ export default function PlanPage({ onStart, onOpenSentences, onChanged }: Props)
               min={5}
               max={600}
               value={minutes}
-              onChange={(e) => setMinutes(Number(e.target.value))}
+              onChange={(e) => setMinutes(e.target.value === '' ? '' : Number(e.target.value))}
             />
           </div>
           <div className="field">

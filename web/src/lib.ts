@@ -19,17 +19,26 @@ export interface PlayOptions {
   onEnd?: () => void
 }
 
-/** 停掉当前正在播放的音频。 */
+/** 停掉当前正在播放的音频。先解绑事件再清 src，避免触发 error 被当成朗读失败。 */
 export function stopAudio(): void {
   currentToken += 1
   if (currentAudio) {
-    currentAudio.pause()
-    currentAudio.src = ''
+    const audio = currentAudio
     currentAudio = null
+    audio.onended = null
+    audio.onerror = null
+    audio.onplaying = null
+    try {
+      audio.pause()
+      audio.removeAttribute('src')
+      audio.load()
+    } catch {
+      /* 忽略浏览器兼容差异 */
+    }
   }
 }
 
-export function ttsUrl(text: string, voice?: string, rate?: number): string {
+function ttsUrl(text: string, voice?: string, rate?: number): string {
   const qs = new URLSearchParams({ text })
   if (voice) qs.set('voice', voice)
   if (rate !== undefined && rate !== 0) qs.set('rate', String(rate))
@@ -58,6 +67,7 @@ export async function playText(
       audio.crossOrigin = 'same-origin'
       currentAudio = audio
       const fail = () => {
+        if (token !== currentToken) { finish(); return }
         failure = '朗读失败：未检测到可用语音。请确认已安装英语语音包，或检查系统语音服务。'
         finish()
       }
@@ -74,29 +84,15 @@ export async function playText(
       audio.onerror = fail
       audio.play().catch(fail)
     })
+    // 手动停止/切换文本优先：被作废的播放不回报失败
+    if (token !== currentToken) return null
     if (failure) return failure
-    if (token !== currentToken) return failure
     if (round + 1 < repeat && gap > 0) {
       await new Promise((r) => setTimeout(r, gap))
     }
   }
   opts.onEnd?.()
   return failure
-}
-
-export function playAudio(url: string): Promise<void> {
-  stopAudio()
-  return new Promise<void>((resolve) => {
-    const audio = new Audio(url)
-    currentAudio = audio
-    const done = () => {
-      if (currentAudio === audio) currentAudio = null
-      resolve()
-    }
-    audio.onended = done
-    audio.onerror = done
-    audio.play().catch(done)
-  })
 }
 
 export function todayStr(): string {
@@ -126,10 +122,6 @@ export function pct(v: number | null | undefined): string {
   return `${Math.round(v)}%`
 }
 
-export function clamp(v: number, lo: number, hi: number): number {
-  return Math.max(lo, Math.min(hi, v))
-}
-
 /** 从释义串里剥出词性，用于拼写题展示"给词性猜词"。 */
 export function posLabel(pos: string[]): string {
   if (!pos.length) return ''
@@ -144,12 +136,6 @@ export function posLabel(pos: string[]): string {
 /** 去掉释义前的词性标记，只留中文，用于"看中文写英文"的题干。 */
 export function stripPos(trans: string): string {
   return trans.replace(/^((?:[a-z]{1,4}\.?(?:&[a-z]{1,4}\.?)?[\s,、]*)+)/i, '').trim()
-}
-
-export function fileStamp(): string {
-  const d = new Date()
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`
 }
 
 export function downloadBlob(content: string, filename: string, type = 'application/json') {

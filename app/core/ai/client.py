@@ -34,6 +34,10 @@ BLOCKED_HOSTS = {
 }
 
 RETRY_STATUS = {429, 500, 502, 503, 504}
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024     # 非流式响应体上限
+MAX_ERROR_BYTES = 4096                    # 错误体读取上限
+MAX_SSE_BYTES = 4 * 1024 * 1024           # 流式累计字节上限
+MAX_SSE_EVENTS = 20_000                   # 流式事件数上限
 
 
 class AIUnavailable(RuntimeError):
@@ -162,7 +166,7 @@ def _ssl_context(ca_file: str = "") -> ssl.SSLContext | None:
     try:
         return ssl.create_default_context(cafile=ca_file)
     except Exception as exc:
-        raise AIUnavailable(f"无法加载自定义 CA 证书：{exc}") from exc
+        raise AIUnavailable("无法加载自定义 CA 证书：请检查证书文件是否存在且为有效 PEM") from exc
 
 
 def _opener_for(host: str, ca_file: str = "") -> urllib.request.OpenerDirector:
@@ -176,9 +180,33 @@ def _opener_for(host: str, ca_file: str = "") -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(*handlers)
 
 
+def _read_limited(resp, limit: int = MAX_RESPONSE_BYTES) -> bytes:
+    """按上限读取响应体，超限抛 AIUnavailable（避免恶意端点撑爆内存）。"""
+    data = resp.read(limit + 1)
+    if data is None:
+        return b""
+    if len(data) > limit:
+        raise AIUnavailable("响应体超过大小上限，已中止读取")
+    return data
+
+
+def _read_error_body(exc) -> str:
+    """读取错误响应体（带上限）并在退出前关闭 HTTPError 响应对象。"""
+    try:
+        data = exc.read(MAX_ERROR_BYTES)
+        return (data or b"")[:300].decode("utf-8", "ignore").strip()
+    except Exception:
+        return ""
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
+
+
 def _request_json(opener, req, timeout: float) -> dict:
     with opener.open(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", "replace")
+        raw = _read_limited(resp).decode("utf-8", "replace")
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -204,7 +232,7 @@ def list_models(
     except AIUnavailable:
         raise
     except urllib.error.HTTPError as exc:
-        detail = exc.read()[:300].decode("utf-8", "ignore").strip()
+        detail = _read_error_body(exc)
         raise AIUnavailable(diagnose_http(exc.code, detail)) from exc
     except Exception as exc:
         raise AIUnavailable(diagnose_exception(exc, url)) from exc
@@ -255,11 +283,7 @@ def diagnose_exception(exc: BaseException, url: str = "") -> str:
     text = str(exc)
     low = text.lower()
     if isinstance(exc, urllib.error.HTTPError):
-        detail = ""
-        try:
-            detail = exc.read()[:300].decode("utf-8", "ignore").strip()
-        except Exception:
-            pass
+        detail = _read_error_body(exc)
         return diagnose_http(exc.code, detail)
     if isinstance(exc, socket.gaierror) or "getaddrinfo" in low or "name or service not known" in low:
         return f"DNS 解析失败：无法解析主机名（{text[:120]}）"
@@ -346,8 +370,13 @@ def _shorten_for_retry(messages: list[dict]) -> list[dict]:
 
 
 def _iter_sse_events(resp):
-    """逐行读取 SSE，产出 data 字段的 JSON 字典。"""
+    """逐行读取 SSE，产出 data 字段的 JSON 字典；带总字节与事件数上限。"""
+    total_bytes = 0
+    events = 0
     for raw_line in resp:
+        total_bytes += len(raw_line)
+        if total_bytes > MAX_SSE_BYTES:
+            raise AIUnavailable("流式响应超过大小上限，已中止读取")
         line = raw_line.decode("utf-8", "replace").strip()
         if not line or line.startswith(":"):
             continue
@@ -358,9 +387,13 @@ def _iter_sse_events(resp):
         if payload == "[DONE]":
             break
         try:
-            yield json.loads(payload)
+            event = json.loads(payload)
         except json.JSONDecodeError:
             continue
+        events += 1
+        if events > MAX_SSE_EVENTS:
+            raise AIUnavailable("流式响应事件数超过上限，已中止读取")
+        yield event
 
 
 def _chat_stream(
@@ -404,7 +437,7 @@ def _chat_stream(
                         if r:
                             reasoning_parts.append(str(r))
     except urllib.error.HTTPError as exc:
-        detail = exc.read()[:300].decode("utf-8", "ignore").strip()
+        detail = _read_error_body(exc)
         raise AIUnavailable(diagnose_http(exc.code, detail)) from exc
     except AIUnavailable:
         raise
@@ -453,7 +486,7 @@ def _post_once(
     try:
         data = _request_json(opener, req, read_timeout)
     except urllib.error.HTTPError as exc:
-        detail = exc.read()[:300].decode("utf-8", "ignore").strip()
+        detail = _read_error_body(exc)
         # 后端不认 response_format：去掉它重试一次，靠 prompt 约束 JSON
         if exc.code == 400 and "response_format" in detail and payload.get("response_format"):
             retry_payload = dict(payload)

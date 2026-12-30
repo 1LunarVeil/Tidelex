@@ -6,7 +6,7 @@ import { COPY } from '../copy'
 
 interface Props {
   wordbookId: string
-  onSelectWordbook: (id: string) => void | Promise<void>
+  onSelectWordbook: (id: string) => boolean | void | Promise<boolean | void>
   voice: string
   autoBuild?: boolean
   onAutoBuildConsumed?: () => void
@@ -24,14 +24,28 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
   const [q, setQ] = useState('')
   const [state, setState] = useState('all')
   const [msg, setMsg] = useState('')
+  const [msgIsErr, setMsgIsErr] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [selectingId, setSelectingId] = useState('')
   const [pasteText, setPasteText] = useState('')
   const [pasteName, setPasteName] = useState('')
   const [detail, setDetail] = useState<Word | null>(null)
   const [card, setCard] = useState<WordDetailAI | null>(null)
   const [cardBusy, setCardBusy] = useState(false)
   const pollRef = useRef<number | null>(null)
+  const pollingRef = useRef(false)
+  const pollingGen = useRef(0)
   const autoStarted = useRef(false)
+  const wordsSeq = useRef(0)
+  const detailSeq = useRef(0)
+  const cardSeq = useRef(0)
+  const loadWordsRef = useRef<() => Promise<void>>(async () => {})
+  const loadBooksRef = useRef<() => Promise<void>>(async () => {})
+
+  const flash = (text: string, isErr = false) => {
+    setMsg(text)
+    setMsgIsErr(isErr)
+  }
 
   const loadBooks = useCallback(async () => {
     // 三个接口互不阻塞：在线目录失败不应拖垮本地词本/内置词本展示
@@ -39,6 +53,7 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
       api.wordbooks(), api.builtinWordbooks(), api.onlineWordbooks(),
     ])
     if (b.status === 'fulfilled') setBooks(b.value.items)
+    else flash(b.reason instanceof Error ? b.reason.message : '本地词本加载失败', true)
     if (bi.status === 'fulfilled') setBuiltin(bi.value.items)
     if (onl.status === 'fulfilled') {
       setOnline(onl.value)
@@ -57,82 +72,136 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
   }
 
   const loadWords = useCallback(async () => {
+    const seq = ++wordsSeq.current
     try {
       const r = await api.words({ q, wordbook_id: wordbookId, state, limit: 200 })
+      if (seq !== wordsSeq.current) return
       setWords(r.items)
       setTotal(r.total)
     } catch (e) {
-      setMsg(e instanceof Error ? e.message : '加载失败')
+      if (seq !== wordsSeq.current) return
+      flash(e instanceof Error ? e.message : '加载失败', true)
     }
   }, [q, wordbookId, state])
 
+  const stopPolling = useCallback(() => {
+    // 递增代数使在途 tick 返回后不再续排（卸载/取消/重启轮询都生效）
+    pollingGen.current += 1
+    if (pollRef.current) {
+      window.clearTimeout(pollRef.current)
+      pollRef.current = null
+    }
+    pollingRef.current = false
+  }, [])
+
+  const startPolling = useCallback(() => {
+    stopPolling()
+    const gen = pollingGen.current
+    const tick = async () => {
+      if (gen !== pollingGen.current) return
+      if (pollingRef.current) return
+      pollingRef.current = true
+      try {
+        const st = await api.buildStatus()
+        if (gen !== pollingGen.current) return
+        setBuild(st)
+        if (!st.running) {
+          stopPolling()
+          if (st.status === 'done') {
+            flash(st.message)
+            await loadBooksRef.current()
+            await loadWordsRef.current()
+          } else if (st.status === 'failed') {
+            flash(`构建失败：${st.error || '未知错误'}`, true)
+          } else if (st.status === 'cancelled') {
+            flash('已取消构建')
+          }
+          return
+        }
+      } catch {
+        stopPolling()
+        return
+      } finally {
+        pollingRef.current = false
+      }
+      if (gen === pollingGen.current) {
+        pollRef.current = window.setTimeout(tick, 600)
+      }
+    }
+    pollRef.current = window.setTimeout(tick, 600)
+  }, [stopPolling])
+
+  // 挂载/卸载只执行一次：加载词本列表与构建状态；轮询逻辑通过 ref 读取最新列表加载函数
   useEffect(() => {
+    let alive = true
     loadBooks().catch(() => {})
-    api.buildStatus().then(setBuild).catch(() => {})
-  }, [loadBooks])
+    api.buildStatus()
+      .then((st) => {
+        if (!alive) return
+        setBuild(st)
+        if (st.running) startPolling()
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+      stopPolling()
+    }
+  }, [loadBooks, startPolling, stopPolling])
 
   useEffect(() => {
     const t = setTimeout(loadWords, 220)
     return () => clearTimeout(t)
   }, [loadWords])
 
-  const stopPolling = () => {
-    if (pollRef.current) {
-      window.clearInterval(pollRef.current)
-      pollRef.current = null
-    }
-  }
-
-  const startPolling = useCallback(() => {
-    stopPolling()
-    pollRef.current = window.setInterval(async () => {
-      try {
-        const st = await api.buildStatus()
-        setBuild(st)
-        if (!st.running) {
-          stopPolling()
-          if (st.status === 'done') {
-            setMsg(st.message)
-            await loadBooks()
-            await loadWords()
-          } else if (st.status === 'failed') {
-            setMsg(`构建失败：${st.error || '未知错误'}`)
-          } else if (st.status === 'cancelled') {
-            setMsg('已取消构建')
-          }
-        }
-      } catch {
-        stopPolling()
-      }
-    }, 600)
-  }, [loadBooks, loadWords])
-
-  useEffect(() => stopPolling, [])
+  loadWordsRef.current = loadWords
+  loadBooksRef.current = loadBooks
 
   const startBuild = useCallback(async () => {
-    setMsg('')
+    flash('')
     try {
       const st = await api.buildStart()
       setBuild(st)
-      startPolling()
+      if (st.running) startPolling()
     } catch (e) {
-      setMsg(e instanceof Error ? e.message : '启动失败')
+      flash(e instanceof Error ? e.message : '启动失败', true)
     }
   }, [startPolling])
 
   useEffect(() => {
-    if (autoBuild && !autoStarted.current && !build?.running) {
+    if (autoBuild && !autoStarted.current) {
       autoStarted.current = true
       onAutoBuildConsumed?.()
-      startBuild()
+      if (build?.running) startPolling()
+      else startBuild()
     }
-  }, [autoBuild, build, onAutoBuildConsumed, startBuild])
+  }, [autoBuild, build, onAutoBuildConsumed, startBuild, startPolling])
 
   const cancelBuild = async () => {
+    stopPolling()
+    // 先本地切到已取消，避免后端 worker 尚未退出时界面卡在进度条
+    setBuild((prev) => (prev ? { ...prev, running: false, status: 'cancelled', message: '已取消' } : prev))
     try {
-      await api.buildCancel()
-    } catch {
-      /* 忽略 */
+      const st = await api.buildCancel()
+      if (st.status === 'done') {
+        // 取消瞬间构建刚好完成：按后端真实状态展示并刷新列表
+        setBuild(st)
+        flash(st.message || '构建已完成')
+        await loadBooks()
+        await loadWords()
+      } else {
+        setBuild({ ...st, running: false, status: 'cancelled', message: '已取消' })
+        flash('已取消构建')
+      }
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '取消失败', true)
+      // 取消失败时回读后端真实状态，避免界面停留在本地乐观的“已取消”
+      try {
+        const st = await api.buildStatus()
+        setBuild(st)
+        if (st.running) startPolling()
+      } catch {
+        /* 保持当前显示 */
+      }
     }
   }
 
@@ -144,14 +213,14 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
       const ok = r.loaded.filter((x) => !x.error)
       const failed = r.loaded.filter((x) => x.error)
       if (ok.length) {
-        setMsg(`导入完成：${ok.map((x) => `${x.id} ${x.total} 词`).join('，')}`)
+        flash(`导入完成：${ok.map((x) => `${x.id} ${x.total} 词`).join('，')}`)
       } else if (failed.length) {
-        setMsg(failed.map((x) => x.error).join('；'))
+        flash(failed.map((x) => x.error).join('；'), true)
       }
       await loadBooks()
       await loadWords()
     } catch (e) {
-      setMsg(e instanceof Error ? e.message : '导入失败')
+      flash(e instanceof Error ? e.message : '导入失败', true)
     } finally {
       setBusy(false)
     }
@@ -164,16 +233,12 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
     setMsg('')
     try {
       const r = await api.downloadOnlineWordbook(item.id)
-      setMsg(`已下载「${r.name}」：${r.total} 词（来源 ${r.source}，${r.license}），已加入本地词本`)
-      try {
-        await loadBooks()
-      } catch {
-        /* 刷新列表失败不改变已导入的事实 */
-      }
-      try {
-        await onSelectWordbook(r.id)
-      } catch (e) {
-        setMsg(`词本已导入，但切换当前词本失败：${e instanceof Error ? e.message : '未知错误'}`)
+      await loadBooks()
+      const switched = (await onSelectWordbook(r.id)) !== false
+      if (switched) {
+        flash(`已下载「${r.name}」：${r.total} 词（来源 ${r.source}，${r.license}），已加入本地词本`)
+      } else {
+        flash(`已下载「${r.name}」，但切换当前词本失败，请在上方手动选择`, true)
       }
     } catch (e) {
       setOnlineErr(e instanceof Error ? e.message : '下载失败，请检查网络连接')
@@ -189,14 +254,16 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
     setMsg('')
     try {
       const r = await api.deleteWordbook(book.id)
-      setMsg(`已删除「${book.name}」${r.active_wordbook ? `，当前词本已切换` : ''}`)
       await loadBooks()
       await loadWords()
+      let switchedOk = true
       if (book.id === wordbookId && r.active_wordbook) {
-        await onSelectWordbook(r.active_wordbook)
+        switchedOk = (await onSelectWordbook(r.active_wordbook)) !== false
       }
+      if (switchedOk) flash(`已删除「${book.name}」${r.active_wordbook ? '，当前词本已切换' : ''}`)
+      else flash(`已删除「${book.name}」，但切换当前词本失败，请在上方手动选择`, true)
     } catch (e) {
-      setMsg(e instanceof Error ? e.message : '删除失败')
+      flash(e instanceof Error ? e.message : '删除失败', true)
     } finally {
       setBusy(false)
     }
@@ -224,7 +291,7 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
       .filter((x): x is { headword: string; trans: string[] } => !!x && !!x.headword && x.trans.length > 0)
 
     if (!entries.length) {
-      setMsg('没有解析出词条。格式：word|释义，每行一个')
+      flash('没有解析出词条。格式：word|释义，每行一个', true)
       return
     }
     setBusy(true)
@@ -236,13 +303,14 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
         description: '手动粘贴导入',
         entries,
       })
-      setMsg(`导入 ${r.total} 个词。已切换到该词本。`)
       setPasteText('')
       setPasteName('')
       await loadBooks()
-      onSelectWordbook(r.id)
+      const switched = (await onSelectWordbook(r.id)) !== false
+      if (switched) flash(`导入 ${r.total} 个词。已切换到该词本。`)
+      else flash(`导入 ${r.total} 个词，但切换当前词本失败，请在上方手动选择`, true)
     } catch (e) {
-      setMsg(e instanceof Error ? e.message : '导入失败')
+      flash(e instanceof Error ? e.message : '导入失败', true)
     } finally {
       setBusy(false)
     }
@@ -253,21 +321,26 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
     setMsg('')
     try {
       const r = await api.uploadWordbook(file, file.name.replace(/\.[^.]+$/, ''))
-      setMsg(`导入 ${r.total} 个词。已切换到该词本。`)
       await loadBooks()
-      onSelectWordbook(r.id)
+      const switched = (await onSelectWordbook(r.id)) !== false
+      if (switched) flash(`导入 ${r.total} 个词。已切换到该词本。`)
+      else flash(`导入 ${r.total} 个词，但切换当前词本失败，请在上方手动选择`, true)
     } catch (e) {
-      setMsg(e instanceof Error ? e.message : '上传失败')
+      flash(e instanceof Error ? e.message : '上传失败', true)
     } finally {
       setBusy(false)
     }
   }
 
   const openDetail = async (w: Word) => {
+    const seq = ++detailSeq.current
+    cardSeq.current += 1
     setDetail(w)
     setCard(null)
+    setCardBusy(false)
     try {
-      const full = await api.word(w.id)
+      const full = await api.word(w.id, wordbookId)
+      if (seq !== detailSeq.current) return
       setDetail(full)
     } catch {
       /* 用列表里的数据 */
@@ -275,13 +348,28 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
   }
 
   const loadCard = async (wordId: number) => {
+    const seq = ++cardSeq.current
     setCardBusy(true)
+    setCard(null)
     try {
-      setCard(await api.wordCard(wordId))
+      const res = await api.wordCard(wordId, false, wordbookId)
+      if (seq !== cardSeq.current) return
+      setCard(res)
     } catch (e) {
-      setMsg(e instanceof Error ? e.message : '获取词卡失败')
+      if (seq !== cardSeq.current) return
+      flash(e instanceof Error ? e.message : '获取词卡失败', true)
     } finally {
-      setCardBusy(false)
+      if (seq === cardSeq.current) setCardBusy(false)
+    }
+  }
+
+  const pickBook = async (id: string) => {
+    if (selectingId) return
+    setSelectingId(id)
+    try {
+      await onSelectWordbook(id)
+    } finally {
+      setSelectingId('')
     }
   }
 
@@ -294,7 +382,7 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
         <span className="sub">共 {total} 条匹配</span>
       </div>
 
-      {msg && <div className="alert ok">{msg}</div>}
+      {msg && <div className={`alert ${msgIsErr ? 'err' : 'ok'}`}>{msg}</div>}
 
       <div className="card">
         <div className="card-title">当前词本</div>
@@ -303,7 +391,8 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
             <span key={b.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
               <button
                 className={`chip ${b.id === wordbookId ? 'on' : ''}`}
-                onClick={() => onSelectWordbook(b.id)}
+                disabled={Boolean(selectingId)}
+                onClick={() => pickBook(b.id)}
               >
                 {b.name}
                 <span style={{ opacity: 0.6, marginLeft: 5 }}>{b.real_count}</span>
@@ -509,7 +598,7 @@ export default function WordbankPage({ wordbookId, onSelectWordbook, voice, auto
               <button className="btn sm" disabled={cardBusy} onClick={() => loadCard(detail.id)}>
                 {cardBusy ? '生成中…' : 'AI 精讲'}
               </button>
-              <button className="btn ghost icon" onClick={() => { setDetail(null); setCard(null) }}>✕</button>
+              <button className="btn ghost icon" onClick={() => { detailSeq.current += 1; cardSeq.current += 1; setDetail(null); setCard(null); setCardBusy(false) }}>✕</button>
             </div>
           </div>
           <div style={{ marginTop: 12 }}>

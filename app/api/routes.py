@@ -30,13 +30,30 @@ api = APIRouter(prefix="/api")
 def get_today(wordbook_id: str | None = None):
     wb = wordbook_id or db.get_setting("active_wordbook", "kaoyan-5500")
     ov = analytics.overview(wb)
+    new_per_day = db.get_int_setting("new_per_day", 45)
+    review_per_day = db.get_int_setting("review_per_day", 150)
+    quota = scheduler.remaining_quota(wb, new_per_day, review_per_day)
+    pause_new = db.get_setting("plan_pause_new", "0") == "1"
+    plan = plan_adjust.build_daily_plan(wb)
+    today_new = int(plan.get("plan_new", 0))
+    today_review = int(plan.get("plan_review", quota["review"]))
     return {
         **ov,
-        "new_per_day": db.get_int_setting("new_per_day", 45),
-        "review_per_day": db.get_int_setting("review_per_day", 150),
+        "new_per_day": new_per_day,
+        "review_per_day": review_per_day,
+        "today_new": today_new,
+        "today_review": today_review,
+        "new_used": quota["new_used"],
+        "review_used": quota["review_used"],
+        "pause_new": pause_new,
         "projection": analytics.projected_finish(wb),
         "wordbook_exists": vocab.get_wordbook(wb) is not None,
     }
+
+
+def _today_plan_budget(wb: str) -> dict:
+    """读取（或即时生成）今日计划预算，供 /api/queue 与 /api/plan/today 共用。"""
+    return plan_adjust.build_daily_plan(wb)
 
 
 @api.get("/queue")
@@ -46,49 +63,107 @@ def get_queue(
     limit: int = 0,
     focus: str = "",
 ):
+    """练习队列：预算统一来自 build_daily_plan，避免计划与队列各算一套。
+
+    focus 为空时使用当前计划重点；显式传入 focus 时按该重点重算预算
+    （用于计划页「去听写」等临时入口，不改变已保存设置）。
+    """
     wb = wordbook_id or db.get_setting("active_wordbook", "kaoyan-5500")
-    items = scheduler.build_queue_default(
-        wb,
-        db.get_int_setting("new_per_day", 45),
-        db.get_int_setting("review_per_day", 150),
-        mode=mode, limit=max(0, limit), focus_override=focus,
-    )
+    mode = mode if mode in (scheduler.QUEUE_MIXED, scheduler.QUEUE_REVIEW, scheduler.QUEUE_MISTAKES) else scheduler.QUEUE_MIXED
+    focus = focus if focus in {"mixed", "review", "mistakes", "sentences", "dictation"} else ""
+    new_per_day = db.get_int_setting("new_per_day", 45)
+    review_per_day = db.get_int_setting("review_per_day", 150)
+    plan = plan_adjust.build_daily_plan(wb, focus_override=focus or None)
+    plan_focus = plan.get("focus") or "mixed"
+
+    if mode == scheduler.QUEUE_MIXED and plan_focus == "review":
+        # 计划重点为复习时，队列同样不再下发新词（与今日计划一致）
+        items = scheduler.build_queue(
+            wb, 0, review_per_day, mode=scheduler.QUEUE_REVIEW,
+            limit=max(0, limit), focus=plan_focus, new_cap=0,
+            review_cap=int(plan.get("due_review_budget", 0)),
+        )
+    elif mode == scheduler.QUEUE_MIXED and plan_focus == "mistakes":
+        mistake_budget = int(plan.get("mistakes_budget", 0))
+        if mistake_budget > 0:
+            items = scheduler.build_queue(
+                wb, 0, review_per_day, mode=scheduler.QUEUE_MISTAKES,
+                limit=max(0, limit), focus=plan_focus, new_cap=0,
+                review_cap=mistake_budget,
+            )
+        else:
+            # 错题专项下无错题（或今日已练完）时回退到期复习，与计划里的回退任务一致
+            items = scheduler.build_queue(
+                wb, 0, review_per_day, mode=scheduler.QUEUE_REVIEW,
+                limit=max(0, limit), focus=plan_focus, new_cap=0,
+                review_cap=int(plan.get("plan_review", 0)),
+            )
+    elif mode == scheduler.QUEUE_MIXED:
+        items = scheduler.build_queue(
+            wb, new_per_day, review_per_day,
+            min_rank=scheduler._min_rank_setting(), mode=mode,
+            limit=max(0, limit), focus=plan_focus,
+            new_cap=int(plan.get("plan_new", 0)),
+            review_cap=int(plan.get("plan_review", 0)),
+        )
+    elif mode == scheduler.QUEUE_REVIEW:
+        items = scheduler.build_queue(
+            wb, 0, review_per_day, mode=mode, limit=max(0, limit), focus=plan_focus,
+            new_cap=0, review_cap=int(plan.get("due_review_budget", 0)),
+        )
+    else:
+        # 错题专项：与计划里的 mistakes_budget 同源（已扣当日已练、受配额与时长约束）
+        items = scheduler.build_queue(
+            wb, 0, review_per_day, mode=mode, limit=max(0, limit), focus=plan_focus,
+            new_cap=0, review_cap=int(plan.get("mistakes_budget", 0)),
+        )
     return {
         "wordbook_id": wb,
         "mode": mode,
+        "focus": plan_focus,
         "count": len(items),
         "items": [item.__dict__ for item in items],
     }
 
 
 class AnswerIn(BaseModel):
-    wordbook_id: str
-    word_id: int
-    mode: str
-    answer: str = ""
-    elapsed_ms: int = 0
+    wordbook_id: str = Field(min_length=1, max_length=64)
+    word_id: int = Field(gt=0)
+    mode: str = Field(default="spell", max_length=20)
+    answer: str = Field(default="", max_length=1000)
+    elapsed_ms: int = Field(default=0, ge=0, le=600_000)
     self_rating: int | None = Field(default=None, ge=1, le=4)
+    client_token: str = Field(default="", max_length=80)
 
 
 @api.post("/answer")
 def post_answer(body: AnswerIn):
     with db.get_db() as conn:
-        row = conn.execute(
-            """SELECT w.headword, w.trans_json, w.exchange FROM words w WHERE w.id = ?""",
-            (body.word_id,),
+        entry = conn.execute(
+            """SELECT w.headword,
+                      COALESCE(e.trans_json, w.trans_json) AS trans_json,
+                      COALESCE(NULLIF(e.exchange, ''), w.exchange) AS exchange
+               FROM wordbook_entries e
+               JOIN wordbooks wb ON wb.id = e.wordbook_id
+               JOIN words w ON w.id = e.word_id
+               WHERE e.wordbook_id = ? AND e.word_id = ?""",
+            (body.wordbook_id, body.word_id),
         ).fetchone()
-    if not row:
-        raise HTTPException(404, "词条不存在")
+    if not entry:
+        raise HTTPException(404, "词条不在当前词本中，或词本已不存在")
 
-    trans = json.loads(row["trans_json"] or "[]")
-    mode = body.mode
+    trans = json.loads(entry["trans_json"] or "[]")
+    mode = body.mode if body.mode in (
+        scheduler.MODE_SPELL, scheduler.MODE_DICTATION,
+        scheduler.MODE_RECALL, scheduler.MODE_RECOGNIZE,
+    ) else scheduler.MODE_SPELL
 
     if mode in (scheduler.MODE_SPELL, scheduler.MODE_DICTATION):
-        res = grading.grade_spell(row["headword"], body.answer, row["exchange"])
+        res = grading.grade_spell(entry["headword"], body.answer, entry["exchange"])
         rating, correct, verdict = res.rating, res.correct, res.verdict
         detail = {"hint": res.hint, "distance": res.distance,
                   "matched_form": res.matched_form}
-        expected = row["headword"]
+        expected = entry["headword"]
     elif mode == scheduler.MODE_RECALL:
         res = grading.grade_recall(trans, body.answer)
         rating, correct, verdict = res.rating, res.correct, res.verdict
@@ -103,22 +178,19 @@ def post_answer(body: AnswerIn):
         expected = "；".join(trans)
         mode = scheduler.MODE_RECOGNIZE
 
+    elapsed = max(0, min(int(body.elapsed_ms), 600_000))
     out = scheduler.apply_review(
         body.wordbook_id, body.word_id, mode,
-        rating, correct, body.elapsed_ms, body.answer,
+        rating, correct, elapsed, body.answer,
+        client_token=body.client_token.strip(),
+        attempt={
+            "prompt": str(body.word_id),
+            "expected": expected,
+            "verdict": verdict,
+            "score": float(rating),
+            "feedback": {**detail, "mode": mode},
+        },
     )
-
-    with db.get_db() as conn:
-        conn.execute(
-            """INSERT INTO attempts(review_id, kind, prompt, expected, answer,
-                                    verdict, score, feedback_json, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                out["review_id"], mode, str(body.word_id), expected, body.answer,
-                verdict, float(rating),
-                json.dumps({**detail, "mode": mode}, ensure_ascii=False), db.utcnow(),
-            ),
-        )
 
     return {
         **out,
@@ -248,12 +320,12 @@ def download_online_wordbook(item_id: str):
 
 
 class WordbookImport(BaseModel):
-    id: str
-    name: str
-    description: str = ""
-    entries: list[dict]
-    source: str = "user"
-    kind: str = "imported"
+    id: str = Field(min_length=1, max_length=64)
+    name: str = Field(default="", max_length=120)
+    description: str = Field(default="", max_length=500)
+    entries: list[dict] = Field(default_factory=list, max_length=20_000)
+    source: str = Field(default="user", max_length=40)
+    kind: str = Field(default="imported", max_length=20)
 
 
 @api.post("/wordbooks")
@@ -263,20 +335,60 @@ def create_wordbook(body: WordbookImport):
         raise HTTPException(400, "词本 id 只能包含字母、数字、下划线与连字符（1-64 字符）")
     if body.id in vocab.reserved_builtin_ids() or body.id in online_wordbooks.catalog_local_ids():
         raise HTTPException(409, "该 id 属于系统词本保留 id，请换一个词本 id")
+    if not body.entries:
+        raise HTTPException(400, "词本里没有词条")
     try:
         payload = body.model_dump()
-        vocab.save_payload_file(payload)
+        payload["kind"] = "imported" if payload.get("kind") not in {"imported"} else payload["kind"]
+        # 先校验并入库，成功后才写 JSON 文件，避免非法词本在磁盘留下模板
         result = vocab.load_wordbook(payload)
+        vocab.save_payload_file(payload)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    return result
+
+
+def _run_upload(data: bytes, filename: str, name: str, wordbook_id: str) -> dict:
+    """在线程池中解析并导入上传的词本（避免阻塞事件循环）。"""
+    entries = vocab.detect_and_parse(filename or "list.txt", data)
+    if not entries:
+        raise ValueError("没有解析出词条，检查文件格式")
+
+    wb_id = (wordbook_id or "").strip()
+    if not wb_id:
+        # 默认 id：时间戳 + 随机后缀，循环查重，避免同日同数量文件相撞
+        import secrets as _secrets
+
+        for _ in range(20):
+            candidate = f"user-{int(__import__('time').time())}-{_secrets.token_hex(3)}"
+            if vocab.get_wordbook(candidate) is None:
+                wb_id = candidate[:64]
+                break
+        else:
+            wb_id = f"user-{_secrets.token_hex(8)}"[:64]
+    if not vocab.valid_wordbook_id(wb_id):
+        raise ValueError("词本 id 只能包含字母、数字、下划线与连字符（1-64 字符）")
+    if wb_id in vocab.reserved_builtin_ids() or wb_id in online_wordbooks.catalog_local_ids():
+        raise ValueError("该 id 属于系统词本保留 id，请换一个词本 id")
+    display_name = (name or (Path(filename or "词本").stem))[:80]
+    payload = {
+        "id": wb_id,
+        "name": display_name,
+        "description": f"导入自 {(filename or '')[:120]}",
+        "entries": entries,
+        "source": "user",
+        "kind": "imported",
+    }
+    result = vocab.load_wordbook(payload)
+    vocab.save_payload_file(payload)
     return result
 
 
 @api.post("/wordbooks/upload")
 async def upload_wordbook(
     file: UploadFile = File(...),
-    name: str = Query(default=""),
-    wordbook_id: str = Query(default=""),
+    name: str = Query(default="", max_length=120),
+    wordbook_id: str = Query(default="", max_length=64),
 ):
     # 分块读取并在超过上限时立即中止，避免把超大文件整个读入内存
     limit = 20 * 1024 * 1024
@@ -291,29 +403,16 @@ async def upload_wordbook(
             raise HTTPException(413, "文件超过 20MB")
         chunks.append(chunk)
     data = b"".join(chunks)
-    try:
-        entries = vocab.detect_and_parse(file.filename or "list.txt", data)
-    except Exception as exc:
-        raise HTTPException(400, f"解析失败：{exc}") from exc
-    if not entries:
-        raise HTTPException(400, "没有解析出词条，检查文件格式")
+    from starlette.concurrency import run_in_threadpool
 
-    wb_id = (wordbook_id or f"user-{db.utcnow()[:10]}-{len(entries)}")[:64]
-    if not vocab.valid_wordbook_id(wb_id):
-        raise HTTPException(400, "词本 id 只能包含字母、数字、下划线与连字符（1-64 字符）")
-    if wb_id in vocab.reserved_builtin_ids() or wb_id in online_wordbooks.catalog_local_ids():
-        raise HTTPException(409, "该 id 属于系统词本保留 id，请换一个词本 id")
-    display_name = (name or (Path(file.filename or "词本").stem))[:80]
-    payload = {
-        "id": wb_id,
-        "name": display_name,
-        "description": f"导入自 {(file.filename or '')[:120]}",
-        "entries": entries,
-        "source": "user",
-        "kind": "imported",
-    }
-    vocab.save_payload_file(payload)
-    return vocab.load_wordbook(payload)
+    try:
+        return await run_in_threadpool(
+            _run_upload, data, file.filename or "list.txt", name, wordbook_id
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(400, f"导入失败：{exc}") from exc
 
 
 @api.delete("/wordbooks/{wordbook_id}")
@@ -324,6 +423,7 @@ def remove_wordbook(wordbook_id: str):
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    plan_adjust.invalidate_today_plan()
     return {"ok": True, **result}
 
 
@@ -348,16 +448,16 @@ def search_words(
 
 
 @api.get("/words/{word_id}")
-def word_detail(word_id: int):
-    w = vocab.get_word(word_id)
+def word_detail(word_id: int, wordbook_id: str | None = None):
+    w = vocab.get_word(word_id, wordbook_id)
     if not w:
         raise HTTPException(404, "词条不存在")
     return w
 
 
 @api.get("/lookup")
-def lookup_word(q: str = Query(min_length=1)):
-    return {"items": vocab.lookup(q)}
+def lookup_word(q: str = Query(min_length=1, max_length=80), wordbook_id: str | None = None):
+    return {"items": vocab.lookup(q, wordbook_id=wordbook_id)}
 
 
 # ---------------- 朗读 ----------------
@@ -370,8 +470,13 @@ def get_tts(
     engine: str | None = None,
 ):
     voice = voice or db.get_setting("tts_voice", "en-US-AriaNeural")
+    if voice not in {v["id"] for v in VOICES}:
+        raise HTTPException(400, "不支持的朗读音色")
     rate = rate if rate is not None else db.get_int_setting("tts_rate", 0)
+    rate = max(-50, min(30, int(rate)))
     engine = engine or db.get_setting("tts_engine", "auto")
+    if engine not in {"auto", "sapi", "edge"}:
+        raise HTTPException(400, "不支持的朗读引擎")
 
     clean = (text or "").strip()
     if not clean:
@@ -397,19 +502,14 @@ def get_voices(force: bool = False):
     return {"presets": VOICES, "sapi": [v["name"] for v in status.get("voices", [])], "status": status}
 
 
-@api.get("/tts/status")
-def tts_status(force: bool = False):
-    return tts.engine_status(force=force)
-
-
 # ---------------- 翻译与 AI ----------------
 
 class TranslateIn(BaseModel):
-    source: str
-    answer: str = ""
-    direction: str = "en2zh"
-    reference: str | None = None
-    key_terms: list[str] | None = None
+    source: str = Field(max_length=4000)
+    answer: str = Field(default="", max_length=4000)
+    direction: str = Field(default="en2zh", max_length=10)
+    reference: str | None = Field(default=None, max_length=4000)
+    key_terms: list[str] | None = Field(default=None, max_length=20)
     persist: bool = True
 
 
@@ -418,6 +518,8 @@ def grade_translation(body: TranslateIn):
     cache_key = _translation_cache_key(body)
     cached = _read_translation_cache(cache_key)
     if cached is not None:
+        if body.persist:
+            _record_translate_attempt(body, cached)
         return cached
 
     result = prompts.grade_translation_with_fallback(
@@ -427,38 +529,46 @@ def grade_translation(body: TranslateIn):
         _write_translation_cache(cache_key, result)
 
     if body.persist:
-        with db.get_db() as conn:
-            conn.execute(
-                """INSERT INTO attempts(kind, prompt, expected, answer, verdict,
-                                        score, feedback_json, created_at)
-                   VALUES ('translate', ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    body.source, body.reference or "", body.answer,
-                    result.get("engine", "rule"), float(result.get("score", 0)),
-                    json.dumps(result, ensure_ascii=False), db.utcnow(),
-                ),
-            )
+        _record_translate_attempt(body, result)
     return result
+
+
+def _record_translate_attempt(body: TranslateIn, result: dict) -> None:
+    with db.get_db() as conn:
+        conn.execute(
+            """INSERT INTO attempts(kind, prompt, expected, answer, verdict,
+                                    score, feedback_json, created_at)
+               VALUES ('translate', ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                body.source, body.reference or "", body.answer,
+                result.get("engine", "rule"), float(result.get("score", 0)),
+                json.dumps(result, ensure_ascii=False), db.utcnow(),
+            ),
+        )
 
 
 def _translation_cache_key(body: TranslateIn) -> str:
     import hashlib
 
-    raw = "|".join([
-        body.direction, body.source.strip(), body.answer.strip(),
-        (body.reference or "").strip(),
-    ])
+    raw = json.dumps(
+        [body.direction, body.source.strip(), body.answer.strip(),
+         (body.reference or "").strip()],
+        ensure_ascii=False,
+    )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
 def _read_translation_cache(key: str) -> dict | None:
+    from datetime import datetime, timedelta, timezone
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat(timespec="seconds")
     with db.get_db() as conn:
         row = conn.execute(
             """SELECT feedback_json FROM attempts
                WHERE kind = 'translate-cache' AND prompt = ?
-                 AND created_at >= datetime('now', '-10 minutes')
+                 AND created_at >= ?
                ORDER BY id DESC LIMIT 1""",
-            (key,),
+            (key, cutoff),
         ).fetchone()
     if not row or not row["feedback_json"]:
         return None
@@ -471,6 +581,9 @@ def _read_translation_cache(key: str) -> dict | None:
 
 
 def _write_translation_cache(key: str, result: dict) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat(timespec="seconds")
     with db.get_db() as conn:
         conn.execute(
             """INSERT INTO attempts(kind, prompt, expected, answer, verdict,
@@ -480,17 +593,30 @@ def _write_translation_cache(key: str, result: dict) -> None:
              json.dumps(result, ensure_ascii=False), db.utcnow()),
         )
         conn.execute(
-            "DELETE FROM attempts WHERE kind = 'translate-cache' "
-            "AND created_at < datetime('now', '-2 days')"
+            "DELETE FROM attempts WHERE kind = 'translate-cache' AND created_at < ?",
+            (cutoff,),
         )
 
 
+class AiTextIn(BaseModel):
+    sentence: str = Field(default="", max_length=4000)
+    translation: str | None = Field(default=None, max_length=4000)
+    word: str = Field(default="", max_length=80)
+    trans: list[str] = Field(default_factory=list, max_length=12)
+    pos: list[str] = Field(default_factory=list, max_length=12)
+    mode: str = Field(default="spell", max_length=20)
+    attempt: str = Field(default="", max_length=500)
+    hints_used: int = Field(default=0, ge=0, le=20)
+    example: str = Field(default="", max_length=1000)
+    exchange: str = Field(default="", max_length=500)
+
+
 @api.post("/ai/explain")
-def ai_explain(payload: dict):
-    sentence = (payload.get("sentence") or "").strip()
+def ai_explain(body: AiTextIn):
+    sentence = (body.sentence or "").strip()
     if not sentence:
         raise HTTPException(400, "缺少句子")
-    res = prompts.explain_sentence(sentence, payload.get("translation"))
+    res = prompts.explain_sentence(sentence, body.translation)
     if res is None:
         return {
             "text": sentences_mod.local_structure_hint(sentence),
@@ -500,27 +626,27 @@ def ai_explain(payload: dict):
 
 
 @api.post("/ai/word")
-def ai_word(payload: dict):
-    word = (payload.get("word") or "").strip()
+def ai_word(body: AiTextIn):
+    word = (body.word or "").strip()
     if not word:
         raise HTTPException(400, "缺少单词")
-    res = prompts.word_detail(word, payload.get("trans") or [], payload.get("pos") or [])
+    res = prompts.word_detail(word, body.trans or [], body.pos or [])
     if res is None:
         raise HTTPException(503, "AI 端点暂不可用，请检查设置中的模型配置")
     return res
 
 
 @api.post("/ai/hint")
-def ai_hint(payload: dict):
+def ai_hint(body: AiTextIn):
     """学习卡的分级提示：AI 优先，失败自动降级到本地规则提示。"""
-    word = (payload.get("word") or "").strip()
+    word = (body.word or "").strip()
     if not word:
         raise HTTPException(400, "缺少单词")
-    trans = payload.get("trans") or []
-    pos = payload.get("pos") or []
-    mode = payload.get("mode") or "spell"
-    attempt = payload.get("attempt") or ""
-    used = int(payload.get("hints_used") or 0)
+    trans = body.trans or []
+    pos = body.pos or []
+    mode = body.mode or "spell"
+    attempt = body.attempt or ""
+    used = int(body.hints_used or 0)
 
     res = prompts.hint_for_word(word, trans, pos, mode, attempt, used)
     if res is not None:
@@ -529,18 +655,17 @@ def ai_hint(payload: dict):
 
 
 @api.post("/ai/quiz")
-def ai_quiz(payload: dict):
+def ai_quiz(body: AiTextIn):
     """针对一个词生成 3 道练习题；AI 失败降级为规则题库。"""
-    word = (payload.get("word") or "").strip()
+    word = (body.word or "").strip()
     if not word:
         raise HTTPException(400, "缺少单词")
-    trans = payload.get("trans") or []
-    pos = payload.get("pos") or []
-    res = prompts.generate_quiz(word, trans, pos, payload.get("example") or "")
+    trans = body.trans or []
+    pos = body.pos or []
+    res = prompts.generate_quiz(word, trans, pos, body.example or "")
     if res is not None:
         return res
-    # 规则版：基于词形变化与释义生成填空/翻译题
-    exchange = payload.get("exchange") or ""
+    exchange = body.exchange or ""
     return {
         "items": _rule_quiz(word, trans, exchange),
         "engine": "rule",
@@ -580,10 +705,52 @@ def _rule_quiz(word: str, trans: list[str], exchange: str = "") -> list[dict]:
 
 
 class ChatIn(BaseModel):
-    question: str
+    question: str = Field(min_length=1, max_length=4000)
     context: dict | None = None
     save: bool = True
     allow_cloud: bool = False
+    consent_token: str = Field(default="", max_length=80)
+
+
+# 云端外发一次性确认码：challenge -> (摘要, 过期时间)，短 TTL、单次消费
+_consent_challenges: dict[str, dict] = {}
+_consent_lock = __import__("threading").Lock()
+_CONSENT_TTL = 120.0
+
+
+def _context_digest(question: str, context: dict | None) -> str:
+    import hashlib
+
+    raw = json.dumps([question, context or {}], ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _issue_consent_challenge(question: str, context: dict | None) -> str:
+    import secrets as _secrets
+    import time as _time
+
+    code = _secrets.token_urlsafe(16)
+    with _consent_lock:
+        now = _time.time()
+        for key in [k for k, v in _consent_challenges.items() if v["expires"] < now]:
+            _consent_challenges.pop(key, None)
+        _consent_challenges[code] = {
+            "digest": _context_digest(question, context),
+            "expires": now + _CONSENT_TTL,
+        }
+    return code
+
+
+def _consume_consent_challenge(code: str, question: str, context: dict | None) -> bool:
+    import time as _time
+
+    if not code:
+        return False
+    with _consent_lock:
+        entry = _consent_challenges.pop(code, None)
+    if not entry or entry["expires"] < _time.time():
+        return False
+    return entry["digest"] == _context_digest(question, context)
 
 
 @api.post("/ai/chat")
@@ -591,21 +758,27 @@ def ai_chat(body: ChatIn):
     question = (body.question or "").strip()
     if not question:
         raise HTTPException(400, "请输入问题")
+    if body.context is not None:
+        ctx_raw = json.dumps(body.context, ensure_ascii=False)
+        if len(ctx_raw) > 16_000:
+            raise HTTPException(413, "上下文过大")
 
     consent = db.get_setting("cloud_share_consent", "0") == "1"
     # 只对「对话助教」实际路由到的第一个可用端点判断是否云端：
     # 云端仅用于翻译/批改时，不应每次聊天都要求外发确认。
-    # 只要候选里有可能落到云端（首个可用是云端，或本地全部不可用会 fall through），
-    # 且未获同意，就先询问。
     has_cloud = _role_routes_to_cloud("chat") or _has_cloud_candidate("chat")
-    if has_cloud and not consent and not body.allow_cloud:
-        return {
-            "text": "当前对话助教使用云端模型，尚未确认是否允许将上下文发送到云端。"
-                    "请先在设置 → 云端与隐私中确认，或切回本地模型。",
-            "engine": "rule",
-            "model": "",
-            "needs_consent": True,
-        }
+    if has_cloud and not consent:
+        # 服务端一次性确认：请求体 allow_cloud 不再单独构成同意
+        if not _consume_consent_challenge(body.consent_token, question, body.context):
+            challenge = _issue_consent_challenge(question, body.context)
+            return {
+                "text": "当前对话助教使用云端模型，尚未确认是否允许将上下文发送到云端。"
+                        "请确认本次发送，或先在设置 → 云端与隐私中确认，或切回本地模型。",
+                "engine": "rule",
+                "model": "",
+                "needs_consent": True,
+                "consent_token": challenge,
+            }
 
     if body.save:
         with db.get_db() as conn:
@@ -615,7 +788,7 @@ def ai_chat(body: ChatIn):
                 (question[:4000], db.utcnow()),
             )
 
-    res = prompts.chat_with_context(question, body.context, allow_cloud=body.allow_cloud)
+    res = prompts.chat_with_context(question, body.context, allow_cloud=True)
     if res is None:
         reply = _rule_chat_reply(question, body.context)
         out = {"text": reply, "engine": "rule", "model": "", "degraded": True}
@@ -701,11 +874,11 @@ def clear_chat_history():
 # ---------------- 句子库 ----------------
 
 class SentencesIn(BaseModel):
-    text: str = ""
-    items: list[dict] = []
-    source: str = ""
-    min_words: int = 0
-    max_words: int = 0
+    text: str = Field(default="", max_length=500_000)
+    items: list[dict] = Field(default_factory=list, max_length=2000)
+    source: str = Field(default="", max_length=120)
+    min_words: int = Field(default=0, ge=0, le=500)
+    max_words: int = Field(default=0, ge=0, le=500)
     auto_split: bool = True
 
 
@@ -723,9 +896,28 @@ def import_sentences(body: SentencesIn):
             ]
     if not items:
         raise HTTPException(400, "没有可导入的内容")
+    clean_items = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise HTTPException(400, f"第 {idx + 1} 条句子格式不正确")
+        en = item.get("en")
+        if not isinstance(en, str) or not en.strip():
+            continue
+        zh = item.get("zh")
+        if zh is not None and not isinstance(zh, str):
+            raise HTTPException(400, f"第 {idx + 1} 条句子的译文格式不正确")
+        clean_items.append({
+            "en": en[:4000],
+            "zh": (zh or "")[:4000],
+            "source": str(item.get("source") or "")[:120],
+            "level": str(item.get("level") or "")[:10],
+            "notes": str(item.get("notes") or "")[:4000],
+        })
+    if not clean_items:
+        raise HTTPException(400, "没有可导入的内容")
 
     result = sentences_mod.add_sentences(
-        items, source=body.source,
+        clean_items, source=body.source,
         min_words=body.min_words, max_words=body.max_words,
     )
     return {**result, "checked": len(items)}
@@ -787,8 +979,8 @@ def remove_sentence(sentence_id: int):
 
 class SentencePatch(BaseModel):
     favorite: bool | None = None
-    zh: str | None = None
-    notes: str | None = None
+    zh: str | None = Field(default=None, max_length=4000)
+    notes: str | None = Field(default=None, max_length=4000)
 
 
 @api.patch("/sentences/{sentence_id}")
@@ -820,9 +1012,9 @@ def pick_sentences(n: int = 5, level: str = "", source: str = "", favorite: bool
 
 
 class SentenceAnswerIn(BaseModel):
-    sentence_id: int
-    direction: str = "en2zh"
-    answer: str
+    sentence_id: int = Field(gt=0)
+    direction: str = Field(default="en2zh", max_length=10)
+    answer: str = Field(max_length=4000)
 
 
 @api.post("/sentences/practice/grade")
@@ -843,17 +1035,23 @@ def grade_sentence(body: SentenceAnswerIn):
         body.sentence_id, body.direction, body.answer.strip(),
         float(result.get("score", 0)), result.get("engine", ""), result,
     )
-    return {**result, "history": stats["history"], "sentence": s}
+    return {**result, "history": stats["history"],
+            "practice_count": stats.get("practice_count", len(stats["history"])),
+            "sentence": s}
 
 
 class TranslateBatchIn(BaseModel):
-    limit: int = 20
-    provider: str | None = None
+    limit: int = Field(default=20, ge=1, le=100)
+    provider: str | None = Field(default=None, max_length=80)
     overwrite: bool = False
 
 
 @api.post("/sentences/prefill")
 def prefill_translations(body: TranslateBatchIn):
+    """批量补译文：总时长上限 120 秒，超时后停止并返回已处理数量。"""
+    import time as _time
+
+    deadline = _time.monotonic() + 120.0
     rows = sentences_mod.list_sentences(state="untranslated", limit=max(1, min(body.limit, 100)))
     items = rows["items"]
     if not items and not body.overwrite:
@@ -871,7 +1069,14 @@ def prefill_translations(body: TranslateBatchIn):
     done = failed = 0
     errors: list[str] = []
     for s in items:
+        if _time.monotonic() >= deadline:
+            errors.append("已达到整批 120 秒上限，剩余句子请再次点击补译文")
+            break
         try:
+            remaining = deadline - _time.monotonic()
+            if remaining <= 1:
+                errors.append("已达到整批 120 秒上限，剩余句子请再次点击补译文")
+                break
             res = ai_router.ask(
                 "translate_batch",
                 [
@@ -881,6 +1086,7 @@ def prefill_translations(body: TranslateBatchIn):
                 ],
                 temperature=0.2,
                 max_tokens=800,
+                timeout=min(60.0, max(5.0, remaining)),
             )
             if res is None:
                 failed += 1
@@ -929,17 +1135,17 @@ def get_providers():
 
 
 class ProviderIn(BaseModel):
-    name: str
-    label: str = ""
-    kind: str = "local"
-    base_url: str
-    api_key: str | None = None
-    model: str = ""
-    timeout: int = 180
-    enabled: int = 1
-    max_tokens: int = 0
-    connect_timeout: int = 10
-    read_timeout: int = 180
+    name: str = Field(min_length=1, max_length=80)
+    label: str = Field(default="", max_length=120)
+    kind: str = Field(default="local", max_length=20)
+    base_url: str = Field(max_length=500)
+    api_key: str | None = Field(default=None, max_length=500)
+    model: str = Field(default="", max_length=200)
+    timeout: int = Field(default=180, ge=5, le=600)
+    enabled: int = Field(default=1, ge=0, le=1)
+    max_tokens: int = Field(default=0, ge=0, le=200_000)
+    connect_timeout: int = Field(default=10, ge=1, le=120)
+    read_timeout: int = Field(default=180, ge=5, le=600)
     price_json: str | dict = "{}"
     consent_at: str | None = None
 
@@ -950,13 +1156,13 @@ def save_provider(body: ProviderIn):
     payload["kind"] = "cloud" if payload.get("kind") == "cloud" else "local"
     if payload.get("api_key") is None:
         payload.pop("api_key", None)
-    elif payload.get("api_key") == "" and body.name:
-        # 显式传空字符串表示清除 Key
-        payload["api_key"] = ""
     if body.consent_at is None:
         payload.pop("consent_at", None)
-    ai_router.save_provider(payload)
-    return {"ok": True}
+    try:
+        result = ai_router.save_provider(payload)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True, **result}
 
 
 @api.delete("/providers/{name}")
@@ -987,9 +1193,13 @@ def provider_models(name: str):
     }
 
 
+class SwitchModelIn(BaseModel):
+    model: str = Field(default="", max_length=200)
+
+
 @api.post("/providers/{name}/model")
-def switch_model(name: str, payload: dict):
-    model = (payload.get("model") or "").strip()
+def switch_model(name: str, payload: SwitchModelIn):
+    model = payload.model.strip()
     p = ai_router.get_provider(name)
     if not p:
         raise HTTPException(404, "端点不存在")
@@ -1018,27 +1228,41 @@ def test_providers():
 
 
 class RoleIn(BaseModel):
-    role: str
-    provider: str
-    model: str | None = None
+    role: str = Field(min_length=1, max_length=40)
+    provider: str = Field(default="", max_length=80)
+    model: str | None = Field(default=None, max_length=200)
 
 
 @api.post("/providers/role")
 def set_role(body: RoleIn):
-    ai_router.set_role(body.role, body.provider, body.model)
+    try:
+        ai_router.set_role(body.role, body.provider, body.model)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     return {"ok": True}
 
 
 class RoleBatchIn(BaseModel):
-    provider: str
-    roles: list[str] = []
+    provider: str = Field(min_length=1, max_length=80)
+    roles: list[str] = Field(default_factory=list, max_length=20)
 
 
 @api.post("/providers/roles/batch")
 def set_roles_batch(body: RoleBatchIn):
     roles = body.roles or [r["key"] for r in config.ROLES]
-    for r in roles:
-        ai_router.set_role(r, body.provider, "")
+    known = {r["key"] for r in config.ROLES}
+    # 先整体校验再写入，避免未知角色/端点不存在时前序角色已部分生效
+    unknown = [r for r in roles if r not in known]
+    if unknown:
+        raise HTTPException(400, f"未知角色：{', '.join(unknown)}")
+    if ai_router.get_provider(body.provider) is None:
+        raise HTTPException(400, "端点不存在")
+    try:
+        for r in roles:
+            # 不传 model：批量分配端点时保留各角色已有的模型覆盖
+            ai_router.set_role(r, body.provider)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     return {"ok": True, "roles": roles, "provider": body.provider}
 
 
@@ -1060,13 +1284,12 @@ def ai_budget():
 # ---------------- 学习计划 / 反馈调整 ----------------
 
 @api.get("/plan/today")
-def plan_today(save: bool = False):
-    plan = plan_adjust.get_daily_plan()
-    if plan is None or save:
-        plan = plan_adjust.build_daily_plan()
-        plan_adjust.save_daily_plan(plan, source="rule")
-        plan = plan_adjust.get_daily_plan() or plan
-    return {**plan, "mistakes": mistakes.daily_plan_section(), "adjustments_today": plan_adjust._adjustments_today(),
+def plan_today(save: bool = False, wordbook_id: str | None = None):
+    wb = wordbook_id or db.get_setting("active_wordbook", "kaoyan-5500")
+    plan = plan_adjust.build_daily_plan(wb)
+    plan_adjust.save_daily_plan(plan, source="rule")
+    return {**plan, "mistakes": mistakes.daily_plan_section(wb),
+            "adjustments_today": plan_adjust._adjustments_today(),
             "max_adjust_per_day": plan_adjust.MAX_ADJUST_PER_DAY}
 
 
@@ -1074,7 +1297,7 @@ class PlanSettingsIn(BaseModel):
     new_per_day: int = Field(ge=0, le=120)
     review_per_day: int = Field(ge=0, le=400)
     daily_minutes: int = Field(ge=5, le=240)
-    focus: str = "mixed"
+    focus: str = Field(default="mixed", max_length=20)
     pause_new: bool = False
 
 
@@ -1087,18 +1310,19 @@ def save_plan_settings(body: PlanSettingsIn):
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return {**plan, "mistakes": mistakes.daily_plan_section(), "adjustments_today": plan_adjust._adjustments_today(),
+    return {**plan, "mistakes": mistakes.daily_plan_section(plan.get("wordbook_id")),
+            "adjustments_today": plan_adjust._adjustments_today(),
             "max_adjust_per_day": plan_adjust.MAX_ADJUST_PER_DAY}
 
 
 class FeedbackIn(BaseModel):
-    content: str = ""
+    content: str = Field(default="", max_length=1000)
     mood: int | None = Field(default=None, ge=1, le=5)
     available_minutes: int | None = Field(default=None, ge=5, le=600)
-    source: str = "checkin"
-    target_type: str = ""
-    target_id: str = ""
-    tags: list[str] = []
+    source: str = Field(default="checkin", max_length=40)
+    target_type: str = Field(default="", max_length=40)
+    target_id: str = Field(default="", max_length=80)
+    tags: list[str] = Field(default_factory=list, max_length=10)
     use_ai: bool = True
 
 
@@ -1116,12 +1340,6 @@ def submit_plan_feedback(body: FeedbackIn):
         raise HTTPException(429, str(exc)) from exc
 
 
-@api.post("/plan/checkin")
-def checkin(body: FeedbackIn):
-    body.source = "checkin"
-    return submit_plan_feedback(body)
-
-
 @api.get("/plan/adjustments")
 def plan_adjustments(limit: int = 20):
     return {"items": plan_adjust.list_adjustments(limit),
@@ -1136,7 +1354,7 @@ def confirm_adjustment(adj_id: int):
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+        raise HTTPException(409, str(exc)) from exc
 
 
 @api.post("/plan/adjustments/{adj_id}/reject")
@@ -1145,6 +1363,8 @@ def reject_adjustment(adj_id: int):
         return plan_adjust.reject_adjustment(adj_id)
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @api.post("/plan/adjustments/{adj_id}/rollback")
@@ -1154,12 +1374,7 @@ def rollback_adjustment(adj_id: int):
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-
-
-@api.get("/feedback/recent")
-def recent_feedback(days: int = 7):
-    return {"items": plan_adjust.recent_feedback(days)}
+        raise HTTPException(409, str(exc)) from exc
 
 
 # ---------------- 错题本 ----------------
@@ -1170,31 +1385,37 @@ def mistakes_summary(wordbook_id: str | None = None):
 
 
 @api.get("/mistakes/queue")
-def mistakes_queue(wordbook_id: str | None = None, limit: int = 20):
+def mistakes_queue(wordbook_id: str | None = None, limit: int = 0):
+    """错题专项队列：默认与 /api/queue?mode=mistakes 同预算（不硬截断 20），limit>0 时才显式截断。"""
     return mistakes.practice_queue(wordbook_id, limit)
 
 
 # ---------------- 真题记录 ----------------
 
 class ExamIn(BaseModel):
-    qtype: str
-    total: int = Field(gt=0)
-    correct: int = Field(ge=0)
-    causes: list[str] = []
-    note: str = ""
-    paper: str = ""
-    exam_date: str | None = None
+    qtype: str = Field(max_length=30)
+    total: int = Field(gt=0, le=500)
+    correct: int = Field(ge=0, le=500)
+    causes: list[str] = Field(default_factory=list, max_length=10)
+    note: str = Field(default="", max_length=500)
+    paper: str = Field(default="", max_length=80)
+    exam_date: str | None = Field(default=None, max_length=20)
 
 
 @api.post("/exams")
 def add_exam(body: ExamIn):
     if body.correct > body.total:
         raise HTTPException(400, "正确数不能大于总题数")
-    day = body.exam_date or db.local_date()
+    raw_day = (body.exam_date or "").strip() or db.local_date()
     try:
-        datetime.strptime(day, "%Y-%m-%d")
+        parsed = datetime.strptime(raw_day, "%Y-%m-%d")
     except ValueError as exc:
         raise HTTPException(400, "记录日期格式应为 YYYY-MM-DD") from exc
+    day = parsed.strftime("%Y-%m-%d")
+    if day != raw_day:
+        raise HTTPException(400, "记录日期格式应为 YYYY-MM-DD（月、日需补零）")
+    if day > db.local_date():
+        raise HTTPException(400, "记录日期不能晚于今天")
     qtype = body.qtype.strip()
     if not qtype:
         raise HTTPException(400, "请填写题型")
@@ -1231,8 +1452,8 @@ def get_stats(wordbook_id: str | None = None, days: int = 14):
     wb = wordbook_id or db.get_setting("active_wordbook", "kaoyan-5500")
     return {
         "overview": analytics.overview(wb),
-        "daily": analytics.daily_activity(min(days, 90)),
-        "modes": analytics.mode_breakdown(30),
+        "daily": analytics.daily_activity(min(max(days, 1), 90), wb),
+        "modes": analytics.mode_breakdown(30, wb),
         "hardest": analytics.hardest_words(15, wb),
         "error_tags": analytics.error_tags(30),
         "exams": analytics.exam_stats(90),
@@ -1272,11 +1493,12 @@ def export_report(wordbook_id: str | None = None):
 class WordCardIn(BaseModel):
     word_id: int
     force: bool = False
+    wordbook_id: str | None = Field(default=None, max_length=64)
 
 
 @api.post("/ai/word-card")
 def word_ai_card(body: WordCardIn):
-    w = vocab.get_word(body.word_id)
+    w = vocab.get_word(body.word_id, body.wordbook_id)
     if not w:
         raise HTTPException(404, "词条不存在")
     model_key = _role_model_key("explain")
@@ -1297,7 +1519,9 @@ def word_ai_card(body: WordCardIn):
             except json.JSONDecodeError:
                 pass
 
-    res = prompts.word_detail(w["headword"], w.get("trans") or [], w.get("pos") or [])
+    trans = [str(t)[:500] for t in (w.get("trans") or [])][:8]
+    pos = [str(p)[:20] for p in (w.get("pos") or [])][:12]
+    res = prompts.word_detail(w["headword"], trans, pos)
     if res is None:
         return {
             "engine": "rule",
@@ -1365,20 +1589,20 @@ class SettingsIn(BaseModel):
 def save_settings(body: SettingsIn):
     allowed = config.public_settings()
     updates: dict[str, str] = {}
-    for k, v in body.values.items():
-        if k not in allowed:
-            continue
-        value = str(v)
-        if k == "exam_date":
-            value = value.strip()
-            if value:
-                try:
-                    datetime.strptime(value, "%Y-%m-%d")
-                except ValueError as exc:
-                    raise HTTPException(400, "考试日期格式应为 YYYY-MM-DD，或留空") from exc
-        updates[k] = value
+    try:
+        for k, v in body.values.items():
+            if k not in allowed:
+                continue
+            updates[k] = config.normalize_setting_value(k, str(v))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     for k, v in updates.items():
         db.set_setting(k, v)
+    if any(k in updates for k in (
+        "new_per_day", "review_per_day", "daily_minutes", "plan_focus",
+        "plan_pause_new", "active_wordbook", "skip_below_rank",
+    )):
+        plan_adjust.invalidate_today_plan()
     return db.all_settings()
 
 
@@ -1391,6 +1615,11 @@ def get_backup():
 
 @api.post("/backup/restore")
 def restore_backup(payload: dict):
+    tables = payload.get("tables") if isinstance(payload, dict) else None
+    if isinstance(tables, dict):
+        total_rows = sum(len(v) for v in tables.values() if isinstance(v, list))
+        if total_rows > 2_000_000:
+            raise HTTPException(413, "备份文件行数超过上限，无法恢复")
     try:
         return backup.restore_payload(payload)
     except ValueError as exc:
@@ -1402,6 +1631,9 @@ def restore_backup(payload: dict):
 @api.get("/system/status")
 def system_status():
     wb = db.get_setting("active_wordbook", "kaoyan-5500")
+    from ..core import security as _security
+
+    store = _security.get_key_store()
     return {
         "version": config.APP_VERSION,
         "frozen": config.is_frozen(),
@@ -1410,6 +1642,8 @@ def system_status():
         "active_wordbook": wb,
         "active_exists": vocab.get_wordbook(wb) is not None,
         "tts": tts.engine_status(),
+        "key_store": getattr(store, "name", "unknown"),
+        "key_store_secure": getattr(store, "name", "") == "dpapi",
         "ai": {
             "active": ai_router.active_provider_summary(),
             "budget": ai_router.budget_state(),

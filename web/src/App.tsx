@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from './api'
 import type { Settings, SystemStatus, Today, Wordbook } from './types'
 import { COPY } from './copy'
@@ -44,6 +44,7 @@ export default function App() {
   const [sys, setSys] = useState<SystemStatus | null>(null)
   const [booting, setBooting] = useState(true)
   const [bootError, setBootError] = useState('')
+  const [notice, setNotice] = useState('')
   const [studyStart, setStudyStart] = useState<StudyStart>({ mode: 'mixed' })
   const [chatOpen, setChatOpen] = useState(true)
   const [autoBuild, setAutoBuild] = useState(false)
@@ -52,24 +53,34 @@ export default function App() {
   const wordbookId = settings.active_wordbook || 'kaoyan-5500'
   const wordbookName = books.find((b) => b.id === wordbookId)?.name || wordbookId
 
+  const bootedRef = useRef(false)
   const refresh = useCallback(async () => {
-    try {
-      const [s, b, t, st] = await Promise.all([
-        api.settings(),
-        api.wordbooks(),
-        api.today(),
-        api.systemStatus(),
-      ])
-      setSettings(s)
-      setBooks(b.items)
-      setToday(t)
-      setSys(st)
+    // 运行期刷新各接口独立处理：单个接口失败不卸载当前页面/练习/表单
+    const [s, b, t, st] = await Promise.allSettled([
+      api.settings(),
+      api.wordbooks(),
+      api.today(),
+      api.systemStatus(),
+    ])
+    const errors: string[] = []
+    if (s.status === 'fulfilled') setSettings(s.value)
+    else errors.push('设置')
+    if (b.status === 'fulfilled') setBooks(b.value.items)
+    else errors.push('词库')
+    if (t.status === 'fulfilled') setToday(t.value)
+    else errors.push('今日进度')
+    if (st.status === 'fulfilled') setSys(st.value)
+    else errors.push('系统状态')
+    if (errors.length) {
+      const msg = `部分数据刷新失败（${errors.join('、')}），已保留当前界面`
+      setNotice(msg)
+      if (!bootedRef.current) setBootError('本地服务没有响应，请重新打开应用')
+    } else {
+      setNotice('')
       setBootError('')
-    } catch (e) {
-      setBootError(e instanceof Error ? e.message : '后端服务没有响应')
-    } finally {
-      setBooting(false)
     }
+    bootedRef.current = true
+    setBooting(false)
   }, [])
 
   useEffect(() => {
@@ -89,10 +100,16 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [tab, refresh])
 
-  const selectWordbook = async (id: string) => {
-    await api.saveSettings({ active_wordbook: id })
+  const selectWordbook = async (id: string): Promise<boolean> => {
+    try {
+      await api.saveSettings({ active_wordbook: id })
+    } catch (e) {
+      setNotice(`切换词本失败：${e instanceof Error ? e.message : '未知错误'}`)
+      return false
+    }
     setSettings((prev) => ({ ...prev, active_wordbook: id }))
     await refresh()
+    return true
   }
 
   const startStudy = (start: StudyStart) => {
@@ -134,6 +151,12 @@ export default function App() {
 
   return (
     <div className={`shell ${chatOpen ? '' : 'chat-collapsed'}`}>
+      {notice && (
+        <div className="toast-bar" role="status">
+          <span>{notice}</span>
+          <button className="btn sm" onClick={() => setNotice('')}>关闭</button>
+        </div>
+      )}
       <aside className="sidebar">
         <div className="brand">
           <h1>{COPY.appName}</h1>
@@ -242,6 +265,7 @@ export default function App() {
         {tab === 'mistakes' && (
           <MistakesPage
             voice={settings.tts_voice || 'en-US-AriaNeural'}
+            wordbookId={wordbookId}
             onStartMistakes={() => startStudy({ mode: 'mistakes' })}
             onOpenSentences={() => setTab('sentences')}
           />
@@ -281,6 +305,7 @@ export default function App() {
       <ChatPanel
         open={chatOpen}
         onToggle={() => setChatOpen((v) => !v)}
+        onOpenSettings={() => setTab('settings')}
         context={{
           page: tab,
           wordbook: wordbookName,

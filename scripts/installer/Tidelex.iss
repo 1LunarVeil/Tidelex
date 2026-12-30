@@ -16,6 +16,7 @@
 
 #define AppName "Tidelex英语学习站"
 #define AppExe "Tidelex.exe"
+#define AppMutexName "Global\TidelexSingleInstance_v1"
 
 [Setup]
 AppId={{8C2E5B1A-6F4D-4A7E-9C3B-2D1F7E9A4C60}
@@ -38,9 +39,8 @@ UninstallDisplayName={#AppName}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=yes
+CloseApplications=no
 RestartApplications=no
-AppMutex=Global\TidelexSingleInstance_v1
 VersionInfoVersion={#AppVersionNumeric}
 VersionInfoTextVersion={#AppVersion}
 VersionInfoProductVersion={#AppVersionNumeric}
@@ -55,6 +55,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
+
+[InstallDelete]
+; 覆盖升级时清理旧版 _internal，避免旧依赖文件残留混装
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
 Source: "{#ProjectRoot}\dist\Tidelex\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -71,6 +75,12 @@ Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,Tidelex英语学习
 [Code]
 const
   WebView2Client = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+  DataDirName = 'Tidelex';
+  LegacyDataDirName = 'EnglishTrainer';
+  MaxWaitSeconds = 10;
+
+var
+  SilentAbort: String;
 
 function WebView2Installed(): Boolean;
 var
@@ -85,9 +95,125 @@ begin
     Result := True;
 end;
 
+function AppRunning(): Boolean;
+begin
+  Result := CheckForMutexes('{#AppMutexName}');
+end;
+
+function NormalizePath(P: String): String;
+begin
+  Result := LowerCase(RemoveBackslashUnlessRoot(AddBackslash(P)));
+end;
+
+function IsSubPath(Child, Parent: String): Boolean;
+var
+  C, P: String;
+begin
+  C := NormalizePath(Child);
+  P := NormalizePath(Parent);
+  Result := (Pos(P, C) = 1);
+end;
+
+function ValidateDirError(Dir: String): String;
+var
+  DataDir, LegacyDir: String;
+begin
+  Result := '';
+  DataDir := ExpandConstant('{localappdata}\' + DataDirName);
+  LegacyDir := ExpandConstant('{localappdata}\' + LegacyDataDirName);
+  if IsSubPath(Dir, DataDir) or IsSubPath(DataDir, Dir) then
+    Result := '安装目录不能与个人数据目录相同或互相包含：' + #13#10 + DataDir + #13#10 +
+      '请选择其他目录（推荐默认位置）。'
+  else if IsSubPath(Dir, LegacyDir) or IsSubPath(LegacyDir, Dir) then
+    Result := '安装目录不能与旧版数据目录相同或互相包含：' + #13#10 + LegacyDir + #13#10 +
+      '请选择其他目录（推荐默认位置）。'
+  else if Dir = ExpandConstant('{localappdata}') then
+    Result := '不能直接安装到 LocalAppData 根目录，请选择子目录（推荐默认位置）。';
+end;
+
+function DirWritable(Dir: String): Boolean;
+var
+  Probe: String;
+begin
+  Result := False;
+  if not ForceDirectories(Dir) then
+    Exit;
+  Probe := AddBackslash(Dir) + '.tidelex-install-probe';
+  if SaveStringToFile(Probe, 'probe', False) then
+  begin
+    DeleteFile(Probe);
+    Result := True;
+  end;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  ErrMsg: String;
+begin
+  Result := True;
+  if CurPageID = wpSelectDir then
+  begin
+    ErrMsg := ValidateDirError(ExpandConstant('{app}'));
+    if ErrMsg <> '' then
+    begin
+      if not WizardSilent() then
+        MsgBox(ErrMsg, mbError, MB_OK);
+      Result := False;
+      Exit;
+    end;
+    if not DirWritable(ExpandConstant('{app}')) then
+    begin
+      if not WizardSilent() then
+        MsgBox('安装目录不可写：' + #13#10 + ExpandConstant('{app}') + #13#10 +
+          '请选择其他目录（推荐默认位置）。', mbError, MB_OK);
+      Result := False;
+    end;
+  end;
+end;
+
+function WaitForAppExit(): Boolean;
+var
+  I: Integer;
+begin
+  Result := not AppRunning();
+  I := 0;
+  while (not Result) and (I < MaxWaitSeconds * 2) do
+  begin
+    Sleep(500);
+    I := I + 1;
+    Result := not AppRunning();
+  end;
+end;
+
 function InitializeSetup(): Boolean;
 begin
   Result := True;
+  SilentAbort := '';
+  if AppRunning() then
+  begin
+    if WizardSilent() then
+    begin
+      if not WaitForAppExit() then
+      begin
+        // 静默模式不弹框（避免 /VERYSILENT 卡在不可见对话框）：
+        // 记录原因，交给 PrepareToInstall 以非零退出码终止（退出码 7），不写入任何文件。
+        Log('Tidelex is still running; silent install will abort.');
+        SilentAbort := 'Tidelex is still running; silent install aborted.';
+      end;
+    end
+    else
+    begin
+      MsgBox('检测到 Tidelex 正在运行。' + #13#10 +
+        '请先关闭 Tidelex 窗口（或从任务管理器结束 Tidelex.exe）后点击「确定」继续安装。',
+        mbInformation, MB_OK);
+      if not WaitForAppExit() then
+      begin
+        MsgBox('Tidelex 仍在运行，安装已取消。请退出 Tidelex 后重新运行安装程序。', mbError, MB_OK);
+        Result := False;
+        Exit;
+      end;
+    end;
+  end;
   if not WebView2Installed() and not WizardSilent() then
   begin
     MsgBox('未检测到 Microsoft Edge WebView2 Runtime。' + #13#10 + #13#10 +
@@ -97,21 +223,55 @@ begin
   end;
 end;
 
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ErrMsg: String;
+begin
+  Result := '';
+  if SilentAbort <> '' then
+  begin
+    Result := SilentAbort;
+    Exit;
+  end;
+  // 静默安装（/VERYSILENT /DIR=...）不会触发 NextButtonClick，这里再校验一次目录，
+  // 防止 /DIR 把程序装进数据目录或不可写目录；非空返回值会让安装中止（退出码 7）。
+  ErrMsg := ValidateDirError(ExpandConstant('{app}'));
+  if ErrMsg <> '' then
+  begin
+    Log('Invalid install dir (PrepareToInstall): ' + ErrMsg);
+    Result := ErrMsg;
+    Exit;
+  end;
+  if not DirWritable(ExpandConstant('{app}')) then
+  begin
+    Log('Install dir not writable: ' + ExpandConstant('{app}'));
+    Result := '安装目录不可写：' + ExpandConstant('{app}');
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  DataDir: String;
+  DataDir, LegacyDir: String;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
     DataDir := ExpandConstant('{localappdata}\Tidelex');
-    if DirExists(DataDir) and not UninstallSilent() then
+    LegacyDir := ExpandConstant('{localappdata}\' + LegacyDataDirName);
+    if UninstallSilent() then
+      Exit;
+    if DirExists(DataDir) or DirExists(LegacyDir) then
     begin
       if MsgBox('是否同时删除个人学习数据？' + #13#10 + #13#10 +
-        DataDir + #13#10 +
+        '将删除以下目录（如存在）：' + #13#10 + DataDir + #13#10 + LegacyDir + #13#10 +
         '包含词库、学习记录、句子库、设置和加密保存的 API Key，删除后无法恢复。' + #13#10 +
-        '选择“否”将保留数据，重新安装后可继续使用。', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+        '选择“否”将保留数据，重新安装后可继续使用。' + #13#10 +
+        '如果使用过 ET_HOME 自定义数据目录，请手动清理。',
+        mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       begin
-        DelTree(DataDir, True, True, True);
+        if DirExists(DataDir) then
+          DelTree(DataDir, True, True, True);
+        if DirExists(LegacyDir) then
+          DelTree(LegacyDir, True, True, True);
       end;
     end;
   end;

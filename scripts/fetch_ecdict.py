@@ -15,6 +15,7 @@ ECDICT (https://github.com/skywind3000/ECDICT, MIT) 提供 76 万词条的
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import sys
 import time
@@ -34,6 +35,7 @@ URL = (
     "ecdict-sqlite-28.zip"
 )
 EXPECTED_SIZE = 216_765_132   # 发布包准确字节数，用于防止下载被截断
+EXPECTED_SHA256 = "ea01f76a3b3351021ce47077e89234465cc9441c8793054495320d06c0c3f3f6"
 
 # 只允许从这些主机下载（GitHub release 会 302 到 objects.githubusercontent.com）
 ALLOWED_DOWNLOAD_HOSTS = {
@@ -57,13 +59,41 @@ def assert_safe_url(url: str) -> None:
         raise SystemExit(f"拒绝不在白名单里的主机：{host}")
 
 
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """跟随重定向时逐跳校验协议与主机白名单。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        assert_safe_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verify_file(path: Path) -> bool:
+    if not path.exists() or path.stat().st_size != EXPECTED_SIZE:
+        return False
+    digest = _sha256_file(path)
+    if digest.lower() != EXPECTED_SHA256.lower():
+        print("[错误] SHA-256 校验失败，已删除损坏文件，请重新下载。")
+        path.unlink(missing_ok=True)
+        return False
+    return True
+
+
 def download(dest: Path) -> bool:
-    """带断点续传的下载。
+    """带断点续传的下载，完成后校验大小与 SHA-256。
 
     GitHub 的 release CDN 偶尔提前断开，只信 Content-Length 不可靠，
-    所以下完必须核对文件大小，不够就续传。
+    所以下完必须核对文件大小，不够就续传；校验失败删除文件。
     """
     assert_safe_url(URL)
+    opener = urllib.request.build_opener(_SafeRedirect())
 
     proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
     if proxy:
@@ -71,9 +101,14 @@ def download(dest: Path) -> bool:
 
     for attempt in range(1, 6):
         have = dest.stat().st_size if dest.exists() else 0
-        if have >= EXPECTED_SIZE:
-            print(f"已下载完整：{human(have)}")
-            return True
+        if have == EXPECTED_SIZE:
+            if _verify_file(dest):
+                print(f"已下载完整：{human(have)}")
+                return True
+            have = 0
+        if have > EXPECTED_SIZE:
+            dest.unlink(missing_ok=True)
+            have = 0
 
         headers = {"User-Agent": "Mozilla/5.0 (Tidelex)"}
         if have:
@@ -85,7 +120,7 @@ def download(dest: Path) -> bool:
         req = urllib.request.Request(URL, headers=headers)
         started = time.time()
         try:
-            with urllib.request.urlopen(req, timeout=900) as resp:
+            with opener.open(req, timeout=900) as resp:
                 mode = "ab" if have and resp.status == 206 else "wb"
                 if mode == "wb":
                     have = 0
@@ -103,9 +138,10 @@ def download(dest: Path) -> bool:
         except Exception as exc:
             print(f"  第 {attempt} 次失败：{exc}")
 
-        if dest.exists() and dest.stat().st_size >= EXPECTED_SIZE:
-            print(f"下载完成：{human(dest.stat().st_size)}")
-            return True
+        if dest.exists() and dest.stat().st_size == EXPECTED_SIZE:
+            if _verify_file(dest):
+                print(f"下载完成：{human(dest.stat().st_size)}")
+                return True
 
     return False
 

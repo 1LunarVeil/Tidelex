@@ -6,16 +6,26 @@ import PlayButton from '../components/PlayButton'
 
 interface Props {
   voice: string
+  wordbookId?: string
   onStartMistakes: () => void
   onOpenSentences: () => void
 }
 
-export default function MistakesPage({ voice, onStartMistakes, onOpenSentences }: Props) {
+const MODE_LABEL: Record<string, string> = {
+  spell: '拼写',
+  recall: '回忆',
+  dictation: '听写',
+  recognize: '认词',
+}
+
+export default function MistakesPage({ voice, wordbookId, onStartMistakes, onOpenSentences }: Props) {
   const [data, setData] = useState<MistakeSummary | null>(null)
   const [err, setErr] = useState('')
+  const [loading, setLoading] = useState(true)
   const [selected, setSelected] = useState<number | null>(null)
   const [card, setCard] = useState<WordDetailAI | null>(null)
   const [cardBusy, setCardBusy] = useState(false)
+  const cardSeq = useRef(0)
   const [quiz, setQuiz] = useState<{ word: string; items: { kind: string; stem: string; answer: string; explanation: string }[]; engine: string } | null>(null)
   const [quizAnswers, setQuizAnswers] = useState<Record<number, string>>({})
   const [quizRevealed, setQuizRevealed] = useState<Record<number, boolean>>({})
@@ -23,29 +33,36 @@ export default function MistakesPage({ voice, onStartMistakes, onOpenSentences }
   const quizRef = useRef<HTMLDivElement>(null)
 
   const load = useCallback(async () => {
+    setLoading(true)
     try {
-      setData(await api.mistakes())
+      setData(await api.mistakes(wordbookId))
       setErr('')
     } catch (e) {
       setErr(e instanceof Error ? e.message : '加载失败')
+    } finally {
+      setLoading(false)
     }
-  }, [])
+  }, [wordbookId])
 
   useEffect(() => {
     load()
   }, [load])
 
   const openCard = async (wordId: number) => {
+    const seq = ++cardSeq.current
     setSelected(wordId)
     setCard(null)
     setQuiz(null)
     setCardBusy(true)
     try {
-      setCard(await api.wordCard(wordId))
+      const res = await api.wordCard(wordId, false, wordbookId)
+      if (seq !== cardSeq.current) return
+      setCard(res)
     } catch (e) {
+      if (seq !== cardSeq.current) return
       setErr(e instanceof Error ? e.message : '获取词卡失败')
     } finally {
-      setCardBusy(false)
+      if (seq === cardSeq.current) setCardBusy(false)
     }
   }
 
@@ -67,10 +84,18 @@ export default function MistakesPage({ voice, onStartMistakes, onOpenSentences }
   }
 
   if (!data) {
-    return <div className="page"><div className="empty"><span className="spin" />统计错题…</div></div>
+    return (
+      <div className="page">
+        {loading && !err && <div className="empty"><span className="spin" />统计错题…</div>}
+        {err && (
+          <>
+            <div className="alert err">{err}</div>
+            <button className="btn" onClick={load}>重试</button>
+          </>
+        )}
+      </div>
+    )
   }
-
-  const selWord = data.words.find((w) => w.word_id === selected)
 
   return (
     <div className="page fade-in">
@@ -83,8 +108,8 @@ export default function MistakesPage({ voice, onStartMistakes, onOpenSentences }
 
       <div className="card">
         <div className="row" style={{ alignItems: 'center', flexWrap: 'wrap' }}>
-          <button className="btn pri" onClick={onStartMistakes} disabled={data.words.length === 0}>
-            错题专项重练（{data.words.length} 词）
+          <button className="btn pri" onClick={onStartMistakes} disabled={data.counts.words === 0}>
+            错题专项重练（{data.counts.words} 词）
           </button>
           <button className="btn" onClick={onOpenSentences} disabled={data.sentences.length === 0}>
             去练低分句子（{data.sentences.length} 句）
@@ -111,7 +136,7 @@ export default function MistakesPage({ voice, onStartMistakes, onOpenSentences }
               {w.last_wrong_answer && (
                 <div className="note" style={{ marginTop: 4 }}>
                   上次答错：{w.last_wrong_answer}
-                  {w.last_wrong_mode ? `（${w.last_wrong_mode === 'spell' ? '拼写' : '回忆'}）` : ''}
+                  {w.last_wrong_mode ? `（${MODE_LABEL[w.last_wrong_mode] || '作答'}）` : ''}
                 </div>
               )}
               {selected === w.word_id && (
@@ -181,7 +206,9 @@ export default function MistakesPage({ voice, onStartMistakes, onOpenSentences }
           <div className="list">
             {data.missed_senses.slice(0, 10).map((m, i) => (
               <div className="list-item" key={i}>
-                <span className="m" style={{ whiteSpace: 'normal' }}>你的答案：{m.answer || '（空）'}</span>
+                <span className="m" style={{ whiteSpace: 'normal' }}>
+                  {m.headword ? `${m.headword} · ` : ''}你的答案：{m.answer || '（空）'}
+                </span>
                 <span className="tag grey">{m.verdict === 'partial' ? '部分正确' : '接近'}</span>
                 <span className="tag grey">{fmtDate(m.at)}</span>
               </div>
@@ -226,7 +253,7 @@ export default function MistakesPage({ voice, onStartMistakes, onOpenSentences }
               )}
             </div>
           ))}
-          {selWord && quiz && <div className="note">目标词：{selWord.headword}</div>}
+          {quiz && <div className="note">目标词：{quiz.word}</div>}
         </div>
       )}
     </div>

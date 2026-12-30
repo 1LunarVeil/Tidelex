@@ -1,4 +1,8 @@
-"""学习分析：周报、诊断与每日计划输入（去除写死的用户画像）。"""
+"""学习分析：周报、诊断与每日计划输入（去除写死的用户画像）。
+
+口径约定：正确率统一为加权口径（总正确次数 / 总作答次数），按词本过滤；
+空数据返回 None，不显示 0%。
+"""
 from __future__ import annotations
 
 import json
@@ -11,8 +15,8 @@ def weekly_report_data(wordbook_id: str) -> dict:
     """给 AI 的结构化周报输入。字段都是短句/数字，方便模型抓重点。"""
     from . import sentences as sentences_mod
 
-    act = analytics.daily_activity(7)
-    modes = analytics.mode_breakdown(7)
+    act = analytics.daily_activity(7, wordbook_id)
+    modes = analytics.mode_breakdown(7, wordbook_id)
     hard = analytics.hardest_words(12, wordbook_id)
     ov = analytics.overview(wordbook_id)
     tags = analytics.error_tags(7)
@@ -21,6 +25,7 @@ def weekly_report_data(wordbook_id: str) -> dict:
     translations = analytics.translation_stats(7)
     exam_date = db.get_setting("exam_date", "")
     daily_minutes = db.get_int_setting("daily_minutes", 60)
+    avg_acc = analytics.weighted_accuracy(7, wordbook_id)
 
     return {
         "周期": f"{act[0]['date']} 至 {act[-1]['date']}",
@@ -33,6 +38,7 @@ def weekly_report_data(wordbook_id: str) -> dict:
         },
         "掌握度分布": {b["label"]: b["count"] for b in ov["bands"]},
         "连续打卡天数": ov["streak"],
+        "近七天平均正确率": avg_acc,
         "近七天": [
             {
                 "日期": d["date"][5:],
@@ -66,8 +72,7 @@ def rule_diagnosis(wordbook_id: str | None = None) -> dict:
     modes = {m["mode"]: m for m in data["分题型表现"]}
     act = data["近七天"]
     total = sum(d["作答次数"] for d in act)
-    accs = [d["正确率"] for d in act if d["正确率"] is not None]
-    avg_acc = round(sum(accs) / len(accs), 1) if accs else None
+    avg_acc = analytics.weighted_accuracy(7, wb)
     spill = None
     recognize = modes.get("recognize")
     spell = modes.get("spell")
@@ -100,7 +105,7 @@ def rule_diagnosis(wordbook_id: str | None = None) -> dict:
     if exam_recent:
         weakest = min(exam_recent, key=lambda x: x.get("accuracy", 0))
         if weakest.get("accuracy", 100) < 60:
-            advice.append(f"真题「{weakest.get('qtype', '')}」正确率偏低（{weakest.get('accuracy')}%），优先复盘错因。")
+            advice.append(f"真题「{_md_escape(weakest.get('qtype', ''))}」正确率偏低（{weakest.get('accuracy')}%），优先复盘错因。")
     if not advice:
         advice.append("各题型表现均衡，保持当前节奏并适当增加长难句翻译练习。")
     if data.get("连续打卡天数", 0) >= 7:
@@ -121,12 +126,19 @@ def rule_diagnosis(wordbook_id: str | None = None) -> dict:
     }
 
 
+def _md_escape(text: str) -> str:
+    s = str(text or "").replace("\r", " ").replace("\n", " ")
+    for ch in ("\\", "`", "*", "_", "[", "]", "|", "#", ">", "<"):
+        s = s.replace(ch, "\\" + ch)
+    return s
+
+
 def rule_report_markdown(diag: dict) -> str:
     lines = [
         f"## 学习诊断（{diag['period']}）",
         "",
         f"- 近七天作答：{diag['total_reviews']} 次"
-        + (f"，平均正确率 {diag['avg_accuracy']}%" if diag["avg_accuracy"] is not None else ""),
+        + (f"，平均正确率 {diag['avg_accuracy']}%" if diag["avg_accuracy"] is not None else "，暂无作答"),
         f"- 连续打卡：{diag['streak']} 天",
         f"- 主要瓶颈：{diag['bottleneck']}",
         "",
@@ -139,7 +151,7 @@ def rule_report_markdown(diag: dict) -> str:
     if diag["hardest_words"]:
         lines.append("")
         lines.append("### 反复出错的词")
-        lines.append("、".join(diag["hardest_words"]))
+        lines.append("、".join(_md_escape(w) for w in diag["hardest_words"]))
     lines.append("")
     lines.append("### 下一步建议")
     for a in diag["advice"]:
@@ -149,26 +161,35 @@ def rule_report_markdown(diag: dict) -> str:
 
 def export_learning_report(wordbook_id: str | None = None) -> str:
     wb = wordbook_id or db.get_setting("active_wordbook", "kaoyan-5500")
+    data = weekly_report_data(wb)
     diag = rule_diagnosis(wb)
-    parts = [rule_report_markdown(diag)]
+    parts = [
+        rule_report_markdown(diag),
+        "\n## 周报数据\n",
+        f"- 近七天平均正确率："
+        + (f"{data['近七天平均正确率']}%" if data["近七天平均正确率"] is not None else "暂无作答"),
+        f"- 真卷成绩："
+        + ("；".join(f"{_md_escape(e['qtype'])} {e['correct']}/{e['total']}（{e['accuracy']}%）"
+                     for e in data["真卷成绩"]) or "暂无"),
+        f"- 真题错因："
+        + ("；".join(
+            f"{_md_escape(t['tag'])} {t['count']} 套"
+            + (f" / 错 {t.get('wrong_questions', 0)} 题（{t.get('wrong_share', 0)}%）"
+               if t.get("wrong_questions") is not None else "")
+            for t in data["真题错因"]
+        ) or "暂无"),
+        f"- 长难句：总 {data['长难句']['总句数']} 句，已练 {data['长难句']['已练']}，"
+        f"缺译文 {data['长难句']['缺译文']}",
+        f"- 翻译批改（7 天）：{data['翻译批改']['total']} 次，"
+        f"AI 均分 {data['翻译批改']['avg_score_ai'] if data['翻译批改']['avg_score_ai'] is not None else '—'}，"
+        f"规则均分 {data['翻译批改']['avg_score_rule'] if data['翻译批改']['avg_score_rule'] is not None else '—'}",
+    ]
     ov = analytics.overview(wb)
     parts.append("\n## 掌握度分布\n")
     for b in ov["bands"]:
         parts.append(f"- {b['label']}：{b['count']}")
-    parts.append(f"\n## 统计范围\n\n- 词本：{wb}\n- 导出时间：{db.local_date()}\n")
+    parts.append(
+        f"\n## 统计范围\n\n- 词本：{wb}\n- 导出时间：{db.local_date()}\n"
+        "- 单词作答统计按当前词本；句子练习与翻译页批改分别统计。\n"
+    )
     return "\n".join(parts)
-
-
-def recent_activity_summary(days: int = 7) -> dict:
-    """对话/反馈共用的轻量摘要，避免把整库数据交给模型。"""
-    act = analytics.daily_activity(days)
-    total = sum(d["reviews"] for d in act)
-    wrong = sum(d["wrong"] for d in act)
-    return {
-        "days": days,
-        "reviews": total,
-        "wrong": wrong,
-        "accuracy": round((total - wrong) / total * 100, 1) if total else None,
-        "active_days": sum(1 for d in act if d["reviews"] > 0),
-        "today": act[-1] if act else None,
-    }

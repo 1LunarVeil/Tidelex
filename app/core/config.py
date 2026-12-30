@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import os
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "Tidelex"
 LEGACY_APP_NAME = "EnglishTrainer"
 APP_TITLE = "Tidelex英语学习站"
 APP_VERSION = "0.1.0-alpha.1"
+
+# 证书扩展名白名单（自定义 CA 只接受本地常规文件）
+CA_EXTENSIONS = {".pem", ".crt", ".cer"}
+MAX_CA_BYTES = 1024 * 1024
 
 
 def is_frozen() -> bool:
@@ -36,9 +40,6 @@ def default_data_root() -> Path:
     - 打包发布运行：ET_HOME 未设置时优先用 %LOCALAPPDATA%/Tidelex；
       若新目录尚未建库而旧版 %LOCALAPPDATA%/EnglishTrainer 已有数据库，则沿用旧目录，
       避免升级后数据丢失。
-
-    打包态数据直接落在 %LOCALAPPDATA%/Tidelex（数据库、词本、缓存、
-    WebView2 用户数据都在这里）。
     """
     env = os.environ.get("ET_HOME")
     if env:
@@ -70,28 +71,35 @@ WORDBOOK_DIR = DATA_DIR / "wordbooks"
 ECDICT_DIR = DATA_DIR / "ecdict"
 DB_PATH = DATA_DIR / "english.db"
 TTS_DIR = DATA_DIR / "tts"
-RECORD_DIR = DATA_DIR / "recordings"
-MODEL_DIR = DATA_DIR / "models"
 LOG_DIR = DATA_DIR / "logs"
 WEBVIEW_DIR = DATA_DIR / "webview2"
 INSTANCE_FILE = DATA_DIR / "instance.json"
 SCHEMA_PATH = resource_path("app/core/schema.sql")
 
 HOST = os.environ.get("ET_HOST", "127.0.0.1")
-PORT = int(os.environ.get("ET_PORT", "8765"))
+
+
+def _env_port(default: int = 8765) -> int:
+    """ET_PORT 非数字时回退默认端口，避免模块导入阶段直接崩溃。"""
+    raw = (os.environ.get("ET_PORT") or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if 0 <= value <= 65535 else default
+
+
+PORT = _env_port()
 
 # 可选考试日期（留空表示不启用倒计时；可在设置页填写 YYYY-MM-DD）
 EXAM_DATE = os.environ.get("ET_EXAM_DATE", "")
 
 
 def ensure_dirs() -> None:
-    for p in (DATA_DIR, WORDBOOK_DIR, ECDICT_DIR, TTS_DIR, RECORD_DIR, MODEL_DIR, LOG_DIR, WEBVIEW_DIR):
+    for p in (DATA_DIR, WORDBOOK_DIR, ECDICT_DIR, TTS_DIR, LOG_DIR, WEBVIEW_DIR):
         p.mkdir(parents=True, exist_ok=True)
-
-
-def default_data_dir_for_user() -> Path:
-    """文档/关于页展示用：当前数据根。"""
-    return ROOT
 
 
 def edge_tts_available() -> bool:
@@ -103,6 +111,117 @@ def edge_tts_available() -> bool:
         return True
     except Exception:
         return False
+
+
+def validate_ca_file(raw: str) -> str:
+    """校验自定义 CA 证书路径，返回原字符串（空串表示不启用）。
+
+    只接受本地盘符绝对路径：拒绝 UNC、设备路径、ADS 冒号、目录、符号链接、
+    非证书扩展名与超过 1MB 的文件。校验失败抛 ValueError。
+    """
+    value = (raw or "").strip()
+    if not value:
+        return ""
+    if len(value) > 260 or "\x00" in value:
+        raise ValueError("证书路径不合法")
+    low = value.lower()
+    if low.startswith(("\\\\", "//", "\\?\\", "\\\\.\\")):
+        raise ValueError("自定义 CA 只支持本地盘符路径，不支持网络共享或设备路径")
+    p = Path(value)
+    if sys.platform == "win32":
+        if not p.is_absolute() or not p.drive or ":" in value[2:]:
+            raise ValueError("自定义 CA 必须是本地盘符绝对路径（例如 C:\\certs\\ca.pem）")
+    elif not p.is_absolute():
+        raise ValueError("自定义 CA 必须是本地绝对路径")
+    try:
+        if p.is_symlink():
+            raise ValueError("自定义 CA 不能是符号链接")
+        real = p.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError("自定义 CA 文件不存在或不可读") from exc
+    try:
+        if not real.is_file():
+            raise ValueError("自定义 CA 必须是普通证书文件")
+        if real.suffix.lower() not in CA_EXTENSIONS:
+            raise ValueError("自定义 CA 扩展名需为 .pem / .crt / .cer")
+        if real.stat().st_size > MAX_CA_BYTES:
+            raise ValueError("自定义 CA 文件超过 1MB 上限")
+    except OSError as exc:
+        raise ValueError("自定义 CA 文件无法读取") from exc
+    return str(real)
+
+
+def _int_range(value: str, lo: int, hi: int, label: str) -> str:
+    try:
+        num = int(str(value).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label}必须是整数") from exc
+    if not lo <= num <= hi:
+        raise ValueError(f"{label}应在 {lo}–{hi} 之间")
+    return str(num)
+
+
+def _float_min(value: str, lo: float, label: str) -> str:
+    try:
+        num = float(str(value).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label}必须是数字") from exc
+    if num < lo or num != num or num in (float("inf"), float("-inf")):
+        raise ValueError(f"{label}不能小于 {lo}")
+    return str(num)
+
+
+def normalize_setting_value(key: str, value: str) -> str:
+    """校验并规范化可写入 settings 的单个值；非法抛 ValueError。"""
+    text = str(value if value is not None else "").strip()
+    if key == "exam_date":
+        if text:
+            from datetime import datetime
+
+            try:
+                datetime.strptime(text, "%Y-%m-%d")
+            except ValueError as exc:
+                raise ValueError("考试日期格式应为 YYYY-MM-DD，或留空") from exc
+        return text
+    if key == "custom_ca_file":
+        return validate_ca_file(text)
+    if key == "new_per_day":
+        return _int_range(text, 0, 120, "每天新词上限")
+    if key == "review_per_day":
+        return _int_range(text, 0, 400, "每天复习上限")
+    if key == "daily_minutes":
+        return _int_range(text, 5, 240, "每日可用分钟")
+    if key == "tts_rate":
+        return _int_range(text, -50, 30, "语速")
+    if key == "skip_below_rank":
+        return _int_range(text, 0, 1000000, "跳过词频排名")
+    if key == "ai_timeout_s":
+        return _int_range(text, 5, 600, "AI 超时")
+    if key == "dictation_repeat":
+        return _int_range(text, 1, 10, "听写重复次数")
+    if key == "budget_daily_tokens":
+        return _int_range(text, 0, 10_000_000, "每日 token 上限")
+    if key == "budget_daily_cost":
+        return _float_min(text, 0.0, "每日费用上限")
+    if key in {"auto_audio", "ai_grade_enabled", "cloud_share_consent", "plan_pause_new"}:
+        if text not in {"0", "1"}:
+            raise ValueError("开关值只能是 0 或 1")
+        return text
+    if key == "tts_engine":
+        if text not in {"auto", "sapi", "edge"}:
+            raise ValueError("朗读引擎不在可选范围内")
+        return text
+    if key == "plan_focus":
+        if text not in {"mixed", "review", "mistakes", "sentences", "dictation"}:
+            raise ValueError("学习重点不在可选范围内")
+        return text
+    if key == "price_currency":
+        return text[:10] or "CNY"
+    if key == "active_wordbook":
+        return text[:64]
+    if key == "tts_voice":
+        return text[:80] or "en-US-AriaNeural"
+    return text[:500]
 
 
 @dataclass
@@ -233,20 +352,8 @@ ROLES = [
 ]
 
 
-@dataclass
-class RuntimeConfig:
-    """启动期只读配置，避免每次请求都读环境变量。"""
-
-    root: Path = ROOT
-    data_dir: Path = DATA_DIR
-    db_path: Path = DB_PATH
-    web_dist: Path = WEB_DIST
-    port: int = PORT
-    defaults: DefaultSettings = field(default_factory=DefaultSettings)
-
-
-def public_settings() -> dict[str, str]:
-    """可写入的前端设置键白名单之外，后端也用它判断哪些键可以落库。"""
+def public_settings() -> set[str]:
+    """可写入的前端设置键白名单。"""
     return {
         "active_wordbook", "new_per_day", "review_per_day", "tts_voice",
         "tts_rate", "tts_engine", "auto_audio", "exam_date", "daily_minutes",

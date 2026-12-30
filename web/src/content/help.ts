@@ -44,7 +44,7 @@ export const HELP_SECTIONS: HelpSection[] = [
     body: `· 粘贴导入：每行「word|释义」或「word 释义」。
 · 文件导入：支持 txt / csv / xlsx / json（字段 headword + trans）。
 · 同名单词会更新释义，不会清除学习进度。
-· ECDICT 构建：设置或空词库页点击「下载 ECDICT 并构建词本（MIT）」，约 200MB，需联网并校验 SHA-256；
+· ECDICT 构建：空词库时在「今日」页或「词库」页点击「下载 ECDICT 并构建词本（MIT）」，约 200MB，需联网并校验 SHA-256；
   构建完成后可离线使用。数据来源 ECDICT（MIT）。
 · 内置词本不随程序分发，全部导入后保存在本机数据目录。`,
   },
@@ -53,7 +53,7 @@ export const HELP_SECTIONS: HelpSection[] = [
     title: '绑定本地 AI（LM Studio / llama.cpp / Ollama）',
     body: `以 LM Studio 为例：
 1. 打开 LM Studio，加载一个模型，并在 Developer 页面开启本地服务（默认端口 1234）。
-2. 回到本应用「设置 → AI 设置」，找到「本地模型」分组。
+2. 回到本应用「设置 → AI 设置引导」下方，找到「本地模型」分组。
 3. 点击该端点的「读取模型」，从列表里选择模型并保存。
 4. 点「测试全部」，看到在线状态即可。
 5. 在「角色分工」里为批改、讲解、周报、对话、批量翻译各自选择端点与模型，或点一键分配。
@@ -70,11 +70,11 @@ llama.cpp server 默认 http://127.0.0.1:8080/v1；Ollama 默认 http://127.0.0.
 · OpenRouter：https://openrouter.ai/api/v1
 · 其他厂商或自建网关：填写以 /v1 结尾的 Base URL
 
-步骤：设置 → AI 设置 → 云端 / API 网关 → 添加（可点模板）→ 填地址、API Key →
-读取模型（失败可手填模型名）→ 测试连接 → 分配角色。
+步骤：设置 → AI 设置引导 → 云端 / API 网关 → 添加（可点模板）→ 填地址、API Key →
+读取模型（失败可手填模型名）→ 测试全部 → 分配角色。
 
 失败提示会区分：DNS 解析失败、证书错误、401 鉴权失败、429 限流、模型不存在、超时、连接被拒绝。
-API Key 使用 Windows DPAPI 加密保存在本机，界面只显示掩码，日志、审计与备份均不含 Key。`,
+API Key 在 Windows 上使用 DPAPI 加密保存在本机，界面只显示掩码，日志、审计与备份均不含 Key。`,
   },
   {
     id: 'privacy',
@@ -138,7 +138,7 @@ API Key 使用 Windows DPAPI 加密保存在本机，界面只显示掩码，日
     title: '常见问题与提示',
     body: `· 首次运行未签名 exe，Windows 可能弹出 SmartScreen 提示：点「更多信息 → 仍要运行」。
 · 防火墙询问：程序只在本机 127.0.0.1 随机端口提供服务，可允许或拒绝对外网络，不影响本机使用。
-· 没有 WebView2 Runtime：启动时会提示安装 Microsoft Edge WebView2 Runtime；也可用 Edge 或默认浏览器打开本地地址。
+· 没有 WebView2 Runtime：程序会提示并自动改用 Microsoft Edge 应用窗口或默认浏览器打开；也可从微软官网安装 WebView2 Runtime 获得原生窗口体验。
 · 端口被占用：程序自动选择空闲端口，无需手动修改。
 · 双击快捷方式没反应：可能已有一个实例在运行，系统会聚焦已有窗口。
 · 无法朗读：确认 Windows 已安装英语语音（设置 → 时间和语言 → 语言 → 添加英语）；或自行安装 edge-tts 并联网使用。

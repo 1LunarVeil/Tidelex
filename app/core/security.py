@@ -10,17 +10,40 @@ from __future__ import annotations
 import base64
 import ctypes
 import ctypes.wintypes as wt
-import hashlib
 import hmac
 import os
 import secrets
 import sys
+import threading
+import time
 from typing import Protocol
 
 DPAPI_PREFIX = "dpapi:"
 B64_PREFIX = "b64:"
 SESSION_ENV = "ET_SESSION_TOKEN"
 SESSION_COOKIE = "et_session"
+# 一次性登录码（桌面窗口首次打开用）：短 TTL、单次消费，不进 URL 历史/命令行
+LOGIN_CODE_TTL = 120.0
+_login_codes: dict[str, float] = {}
+_login_lock = threading.Lock()
+
+
+def issue_login_code() -> str:
+    code = secrets.token_urlsafe(24)
+    with _login_lock:
+        now = time.time()
+        for key in [k for k, exp in _login_codes.items() if exp < now]:
+            _login_codes.pop(key, None)
+        _login_codes[code] = now + LOGIN_CODE_TTL
+    return code
+
+
+def consume_login_code(code: str) -> bool:
+    if not code:
+        return False
+    with _login_lock:
+        exp = _login_codes.pop(code, None)
+    return bool(exp is not None and exp >= time.time())
 
 
 class KeyDecryptError(RuntimeError):
@@ -166,13 +189,6 @@ def decrypt_key(stored: str) -> str | None:
         return None
 
 
-def has_usable_key(stored: str) -> bool:
-    """判断密文是否可正常解密（用于 has_key 展示）。"""
-    if not stored:
-        return False
-    return decrypt_key(stored) is not None
-
-
 def stored_key(stored: str) -> tuple[str, str]:
     """返回 (可用的明文 Key, 状态)。
 
@@ -208,10 +224,6 @@ def tokens_equal(a: str | None, b: str | None) -> bool:
 def session_token() -> str:
     """当前进程会话令牌。打包启动器会写入 ET_SESSION_TOKEN。"""
     return os.environ.get(SESSION_ENV, "")
-
-
-def derive_instance_token(seed: str) -> str:
-    return hashlib.sha256(seed.encode("utf-8")).hexdigest()
 
 
 def redact(text: str, limit: int = 400) -> str:

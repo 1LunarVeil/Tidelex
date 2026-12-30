@@ -14,6 +14,7 @@ import asyncio
 import base64
 import concurrent.futures
 import hashlib
+import json
 import logging
 import os
 import subprocess
@@ -86,7 +87,8 @@ def child_env() -> dict:
 
 
 def _key(text: str, voice: str, rate: int) -> str:
-    raw = f"{text.strip().lower()}|{voice}|{rate}"
+    """无歧义缓存键：JSON 数组编码后哈希，避免 | 拼接造成碰撞。"""
+    raw = json.dumps([text.strip().lower(), str(voice), int(rate)], ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
 
@@ -271,6 +273,8 @@ def _sapi_synthesize(text: str, out: Path, voice: str = "", rate: int = 0) -> Pa
             "或在设置里切换到在线朗读（需联网）。"
         )
     wav = out.with_suffix(".wav")
+    # 先写唯一临时文件，成功后原子替换；失败/超时删除临时文件，避免半截 wav 被当成缓存
+    tmp = wav.with_name(f"{wav.name}.{os.getpid()}.{threading.get_ident()}.part")
     b64 = lambda v: base64.b64encode(v.encode("utf-8")).decode("ascii")
     script = (
         "try { "
@@ -288,17 +292,25 @@ def _sapi_synthesize(text: str, out: Path, voice: str = "", rate: int = 0) -> Pa
     extra_env = {
         "TIDELEX_TTS_TEXT": b64(text),
         "TIDELEX_TTS_VOICE": b64(target_voice),
-        "TIDELEX_TTS_OUT": str(wav),
+        "TIDELEX_TTS_OUT": str(tmp),
         "TIDELEX_TTS_RATE": str(_sapi_rate(rate)),
     }
     try:
-        proc = _run_ps_binary(script, 45, extra_env=extra_env)
-    except subprocess.TimeoutExpired as exc:
-        raise TTSError("系统语音合成超时") from exc
-    if proc.returncode != 0 or not wav.exists() or wav.stat().st_size < 512:
-        err = _decode(proc.stderr)[:200] or _decode(proc.stdout)[:200]
-        raise TTSError(f"系统语音合成失败：{err or '未知错误'}")
-    return wav
+        try:
+            proc = _run_ps_binary(script, 45, extra_env=extra_env)
+        except subprocess.TimeoutExpired as exc:
+            raise TTSError("系统语音合成超时") from exc
+        if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size < 512:
+            err = _decode(proc.stderr)[:200] or _decode(proc.stdout)[:200]
+            raise TTSError(f"系统语音合成失败：{err or '未知错误'}")
+        try:
+            os.replace(tmp, wav)
+        except OSError:
+            if not wav.exists():
+                raise
+        return wav
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 # ---- edge-tts（在线，可选）----
@@ -316,24 +328,21 @@ async def _edge_synthesize(text: str, voice: str, rate: int, out: Path) -> None:
     if voice not in _allowed_edge_voices():
         voice = _allowed_edge_voices()[0]
     rate_str = f"{rate:+d}%" if rate else "+0%"
-
-    # edge-tts 底层 aiohttp 会读 HTTP_PROXY/ALL_PROXY；传 proxy="" 会被当成未设置。
-    # 在构造 Communicate 到 save 完成期间临时摘掉这些变量。
-    proxy_keys = (
-        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
-        "http_proxy", "https_proxy", "all_proxy",
-    )
-    # 代理环境变量是进程级的，串行化避免并发请求互相影响
-    with _edge_lock:
-        saved = {k: os.environ.pop(k) for k in proxy_keys if k in os.environ}
-        try:
-            communicate = edge_tts.Communicate(text, voice, rate=rate_str)
-            await communicate.save(str(out))
-        finally:
-            os.environ.update(saved)
-
-    if not out.exists() or out.stat().st_size < 512:
-        raise TTSError("在线朗读返回了空音频")
+    # 先写同目录唯一临时文件，校验完整后原子替换；失败不留半截 mp3
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.part")
+    # edge-tts 底层 aiohttp 默认 trust_env=True 会读取 HTTP_PROXY/ALL_PROXY，
+    # 经本地代理访问微软语音服务常拿 502。显式传 proxy="" 让 aiohttp 跳过
+    # 环境代理（proxy 非 None 时不走 trust_env 分支），不修改进程级 os.environ，
+    # 避免与并发 AI 请求/子进程产生竞态。
+    try:
+        with _edge_lock:
+            communicate = edge_tts.Communicate(text, voice, rate=rate_str, proxy="")
+            await communicate.save(str(tmp))
+        if not tmp.exists() or tmp.stat().st_size < 512:
+            raise TTSError("在线朗读返回了空音频")
+        os.replace(tmp, out)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 # ---- 统一入口 ----
@@ -363,7 +372,6 @@ def synthesize(
     wav_cached = out.with_suffix(".wav")
     if wav_cached.exists() and wav_cached.stat().st_size > 512:
         return wav_cached, "cache"
-
     eng = engine or "auto"
     if eng == "auto":
         order = ("sapi", "edge")
@@ -376,6 +384,7 @@ def synthesize(
         try:
             if name == "sapi":
                 wav = _sapi_synthesize(text, out, voice, rate)
+                _maybe_purge()
                 return wav, "sapi"
             if name == "edge":
                 if not config.edge_tts_available():
@@ -384,6 +393,7 @@ def synthesize(
                         raise first_err
                     raise TTSError("在线朗读不可用：当前版本未启用 edge-tts 或未安装")
                 _run_async(_edge_synthesize(text, voice, rate, out))
+                _maybe_purge()
                 return out, "edge"
             raise TTSError(f"未知朗读引擎：{name}")
         except Exception as exc:  # 网络/服务问题都应降级，不该冒泡成 500
@@ -409,15 +419,39 @@ def engine_status(force: bool = False) -> dict:
 
 
 def purge_cache(max_mb: int = 300) -> int:
-    """缓存超过上限时按最旧删除，返回删除的文件数。"""
-    files = sorted(config.TTS_DIR.glob("*"), key=lambda p: p.stat().st_mtime)
+    """缓存超过上限时按最旧删除，返回删除的文件数。容错文件被并发删除。"""
+    try:
+        files = sorted(
+            (p for p in config.TTS_DIR.glob("*") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+        )
+    except OSError:
+        return 0
     total = sum(p.stat().st_size for p in files)
     removed = 0
     budget = max_mb * 1024 * 1024
     for p in files:
         if total <= budget:
             break
-        total -= p.stat().st_size
-        p.unlink(missing_ok=True)
-        removed += 1
+        try:
+            size = p.stat().st_size
+            p.unlink(missing_ok=True)
+            total -= size
+            removed += 1
+        except OSError:
+            continue
     return removed
+
+
+def _maybe_purge() -> None:
+    """合成成功后低开销检查缓存上限（每 20 次最多一次）。"""
+    global _purge_counter
+    _purge_counter += 1
+    if _purge_counter % 20 == 0:
+        try:
+            purge_cache()
+        except Exception:
+            logging.getLogger("tidelex.tts").warning("tts cache purge failed", exc_info=True)
+
+
+_purge_counter = 0

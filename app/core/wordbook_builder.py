@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import sqlite3
 import threading
 import time
@@ -22,7 +23,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-from . import config, grading, vocab
+from . import config, db, grading, vocab
 
 ECDICT_VERSION = "1.0.28"
 ECDICT_URL = (
@@ -48,12 +49,14 @@ class BuildConflict(RuntimeError):
     """已有 ECDICT 构建任务在运行。"""
 
 
-def _sha256_file(path: Path) -> str:
+def _sha256_file(path: Path, cancel: threading.Event | None = None) -> str:
     import hashlib
 
     h = hashlib.sha256()
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
+            if cancel is not None and cancel.is_set():
+                raise JobCancelled()
             h.update(chunk)
     return h.hexdigest()
 
@@ -65,6 +68,29 @@ def _assert_safe_url(url: str) -> None:
     host = (parsed.hostname or "").lower()
     if host not in ALLOWED_HOSTS:
         raise JobFailed(f"拒绝不在白名单里的主机：{host}")
+
+
+def _read_chunk(resp, size: int, cancel: threading.Event, timeout: float = 2.0) -> bytes:
+    """读取一块响应数据，同时把底层 socket 超时压到 timeout 秒。
+
+    注意：Python 的 SocketIO 在一次 socket.timeout 后会拒绝继续读取，
+    所以这里不做“超时后重试读”；超时由调用方的重试/续传逻辑处理，
+    取消请求最迟在一个 socket 超时（2 秒）内被检查到。
+    """
+    if cancel.is_set():
+        raise JobCancelled()
+    try:
+        resp.fp.raw._sock.settimeout(timeout)
+    except Exception:
+        pass
+    try:
+        if hasattr(resp, "read1"):
+            return resp.read1(size)
+        return resp.read(size)
+    except (socket.timeout, TimeoutError):
+        if cancel.is_set():
+            raise JobCancelled()
+        raise
 
 
 def download_ecdict(dest: Path, cancel: threading.Event, progress) -> None:
@@ -81,7 +107,9 @@ def download_ecdict(dest: Path, cancel: threading.Event, progress) -> None:
             headers["Range"] = f"bytes={have}-"
         req = urllib.request.Request(ECDICT_URL, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=900) as resp:
+            # 连接/首包超时 2 秒；分块读取在 _read_chunk 中同样压到 2 秒，
+            # 因此连接阶段卡住时取消最迟约 2 秒生效；失败后按断点续传重试
+            with urllib.request.urlopen(req, timeout=2) as resp:
                 mode = "ab" if have and getattr(resp, "status", 200) == 206 else "wb"
                 if mode == "wb":
                     have = 0
@@ -89,7 +117,7 @@ def download_ecdict(dest: Path, cancel: threading.Event, progress) -> None:
                     while True:
                         if cancel.is_set():
                             raise JobCancelled()
-                        chunk = resp.read(1 << 20)
+                        chunk = _read_chunk(resp, 1 << 16, cancel)
                         if not chunk:
                             break
                         fh.write(chunk)
@@ -101,21 +129,60 @@ def download_ecdict(dest: Path, cancel: threading.Event, progress) -> None:
             raise
         except Exception as exc:
             progress(0, f"下载失败第 {attempt} 次，重试中：{str(exc)[:80]}")
-            time.sleep(min(3 * attempt, 8))
+            if cancel.wait(min(3 * attempt, 8)):
+                raise JobCancelled()
     if not dest.exists() or dest.stat().st_size < ECDICT_EXPECTED_SIZE:
         raise JobFailed("ECDICT 下载不完整，请检查网络后重试")
     progress(99, "校验文件完整性…")
-    digest = _sha256_file(dest)
+    digest = _sha256_file(dest, cancel)
     if digest.lower() != ECDICT_SHA256.lower():
         dest.unlink(missing_ok=True)
         raise JobFailed("ECDICT 文件校验失败（SHA-256 不匹配），请重试下载")
 
 
-def extract_ecdict(zip_path: Path, target_dir: Path, progress) -> Path:
+def _sqlite_usable(db_path: Path, deep: bool = True, cancel: threading.Event | None = None) -> bool:
+    """完整性校验：能打开且 stardict 表可查询、行数不为 0。
+
+    deep=True 时额外执行 PRAGMA quick_check（解压后校验用）；
+    轮询状态接口用 deep=False，避免对 850MB 库反复全表扫描。
+    传入 cancel 时，校验前后各检查一次取消。
+    """
+    if cancel is not None and cancel.is_set():
+        raise JobCancelled()
+    if not db_path.exists() or db_path.stat().st_size <= 100_000_000:
+        return False
+    try:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            row = conn.execute("SELECT COUNT(*) AS n FROM stardict").fetchone()
+            if not row or int(row[0] or 0) <= 0:
+                return False
+            if not deep:
+                return True
+            if cancel is not None and cancel.is_set():
+                raise JobCancelled()
+            quick = conn.execute("PRAGMA quick_check").fetchone()
+            return bool(quick and str(quick[0]).lower() == "ok")
+        finally:
+            conn.close()
+    except JobCancelled:
+        raise
+    except Exception:
+        return False
+
+
+def extract_ecdict(zip_path: Path, target_dir: Path, progress, cancel: threading.Event | None = None) -> Path:
+    """解压 stardict.db 到临时文件并原子替换；已有损坏库会自动重解压。"""
     target_dir.mkdir(parents=True, exist_ok=True)
     db_path = target_dir / "stardict.db"
-    if db_path.exists() and db_path.stat().st_size > 100_000_000:
+    if _sqlite_usable(db_path, cancel=cancel):
         return db_path
+    if db_path.exists():
+        # 旧库存在但损坏/不完整：删掉后重新解压
+        try:
+            db_path.unlink()
+        except OSError:
+            pass
     progress(0, "解压词典（约 850 MB）…")
     try:
         with zipfile.ZipFile(zip_path) as zf:
@@ -128,18 +195,28 @@ def extract_ecdict(zip_path: Path, target_dir: Path, progress) -> Path:
                     raise JobFailed(f"压缩包内有可疑路径：{name}")
                 dest = (target_dir / name).resolve()
                 dest.relative_to(target_dir.resolve())
-                with zf.open(info) as src, dest.open("wb") as out:
-                    while True:
-                        chunk = src.read(1 << 20)
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                        done += len(chunk)
-                        progress(done / total * 100, f"解压词典 {done / 1e6:.0f} MB")
+                tmp = dest.with_name(dest.name + ".part")
+                try:
+                    with zf.open(info) as src, tmp.open("wb") as out:
+                        while True:
+                            if cancel is not None and cancel.is_set():
+                                raise JobCancelled()
+                            chunk = src.read(1 << 20)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            done += len(chunk)
+                            progress(done / total * 100, f"解压词典 {done / 1e6:.0f} MB")
+                    tmp.replace(dest)
+                finally:
+                    tmp.unlink(missing_ok=True)
     except zipfile.BadZipFile as exc:
         raise JobFailed("ECDICT 压缩包损坏，请重试下载") from exc
     if not db_path.exists():
         raise JobFailed("解压后没找到 stardict.db")
+    if not _sqlite_usable(db_path, cancel=cancel):
+        db_path.unlink(missing_ok=True)
+        raise JobFailed("解压后的词典数据库校验失败，请重试构建")
     return db_path
 
 
@@ -197,7 +274,7 @@ def _parse_pos(pos: str | None) -> list[str]:
     return seen
 
 
-def _fetch_ecdict_entries(db_path: Path, tag: str) -> list[dict]:
+def _fetch_ecdict_entries(db_path: Path, tag: str, cancel: threading.Event | None = None) -> list[dict]:
     """按 ECDICT 标签取词：cet4 / cet6 / ky / zk / gk。分支 SQL 全为固定字面量。"""
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
@@ -228,12 +305,18 @@ def _fetch_ecdict_entries(db_path: Path, tag: str) -> list[dict]:
                 "SELECT word, phonetic, translation, pos, tag, bnc, frq, exchange FROM stardict "
                 "WHERE (' ' || tag || ' ') LIKE '% zk %'"
             )
-        rows = [dict(r) for r in cur]
+        rows = []
+        for i, r in enumerate(cur):
+            if cancel is not None and (i % 5000 == 0) and cancel.is_set():
+                raise JobCancelled()
+            rows.append(dict(r))
     finally:
         conn.close()
 
     out: list[dict] = []
-    for row in rows:
+    for idx, row in enumerate(rows):
+        if cancel is not None and (idx % 5000 == 0) and cancel.is_set():
+            raise JobCancelled()
         head = (row["word"] or "").strip()
         if not head or len(head) < 2 or len(head) > 30:
             continue
@@ -275,15 +358,23 @@ def _book(book_id: str, name: str, description: str, entries: list[dict],
     }
 
 
-def build_books_from_ecdict(db_path: Path, out_dir: Path, progress) -> list[dict]:
+def build_books_from_ecdict(db_path: Path, out_dir: Path, progress, cancel: threading.Event | None = None) -> list[dict]:
     """从 ECDICT 生成 6 本词本（结构与旧内置词本一致，来源仅 ECDICT）。"""
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    def check() -> None:
+        if cancel is not None and cancel.is_set():
+            raise JobCancelled()
+
     progress(5, "读取四级词汇…")
-    cet4 = _fetch_ecdict_entries(db_path, "cet4")
+    cet4 = _fetch_ecdict_entries(db_path, "cet4", cancel)
+    check()
     progress(20, "读取六级词汇…")
-    cet6 = _fetch_ecdict_entries(db_path, "cet6")
+    cet6 = _fetch_ecdict_entries(db_path, "cet6", cancel)
+    check()
     progress(40, "读取考研大纲词…")
-    ky = _fetch_ecdict_entries(db_path, "ky")
+    ky = _fetch_ecdict_entries(db_path, "ky", cancel)
+    check()
     progress(60, "整理考研词本…")
     progress(70, "按大纲生成重点分段与熟词僻义…")
 
@@ -330,8 +421,11 @@ def build_books_from_ecdict(db_path: Path, out_dir: Path, progress) -> list[dict
               senses, "ecdict"),
     ]
     for idx, book in enumerate(books):
+        check()
         path = out_dir / f"{book['id']}.json"
-        path.write_text(json.dumps(book, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(book, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(path)
         progress(70 + (idx + 1) * 4, f"已生成 {book['name']}（{len(book['entries'])} 词）")
     return books
 
@@ -340,14 +434,18 @@ def build_books_from_ecdict(db_path: Path, out_dir: Path, progress) -> list[dict
 
 class _State:
     def __init__(self) -> None:
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.cancel = threading.Event()
+        self.job_id = 0
         self.running = False
+        # stopping=True 表示已请求取消、worker 线程尚未退出（此时不允许重新启动）
+        self.stopping = False
         self.progress = 0.0
         self.message = ""
         self.status = "idle"       # idle | running | done | failed | cancelled
         self.error = ""
         self.books: list[dict] = []
+        self.thread: threading.Thread | None = None
 
 
 _state = _State()
@@ -366,84 +464,195 @@ def status() -> dict:
 
 
 def cancel() -> bool:
-    if not _state.running:
-        return False
-    _state.cancel.set()
+    """请求取消后台构建；立即把可见状态标为 cancelled（worker 会尽快退出）。"""
+    with _state.lock:
+        if not _state.running or _state.stopping:
+            return False
+        _state.cancel.set()
+        _state.status = "cancelled"
+        _state.message = "正在取消…"
+        _state.running = False
+        _state.stopping = True
     return True
 
 
-def _set(progress: float | None = None, message: str | None = None) -> None:
+def _set(progress: float | None = None, message: str | None = None,
+         job_id: int | None = None) -> None:
+    """更新进度/文案；传入 job_id 时只允许当前任务写入，避免旧 worker 覆盖新任务。"""
     with _state.lock:
+        if job_id is not None and _state.job_id != job_id:
+            return
         if progress is not None:
             _state.progress = max(0.0, min(100.0, progress))
         if message is not None:
             _state.message = message
 
 
-def _worker() -> None:
+def _worker(job_id: int | None = None) -> None:
+    """后台线程入口：无论成功/失败/取消，退出时复位取消位与 stopping 标志。
+
+    仅当仍是当前任务（job_id 一致）时才写状态，避免旧 worker 的收尾
+    误清新启动任务的 running/cancel/status。
+    """
+    try:
+        _worker_impl(job_id)
+    finally:
+        with _state.lock:
+            if job_id is None:
+                # 无 job_id（测试直接调用）：仅当没有活动任务时复位
+                if not _state.running:
+                    _state.cancel.clear()
+                    _state.stopping = False
+            elif _state.job_id == job_id:
+                _state.cancel.clear()
+                _state.stopping = False
+                _state.running = False
+
+
+def _worker_impl(job_id: int | None = None) -> None:
+    def is_current() -> bool:
+        return job_id is None or _state.job_id == job_id
+
+    def progress(value: float | None = None, message: str | None = None) -> None:
+        _set(value, message, job_id)
+
+    def finish(status: str, message: str, error: str = "", books: list | None = None,
+               progress: float | None = None) -> None:
+        with _state.lock:
+            if not is_current():
+                return
+            _state.status = status
+            _state.message = message
+            if error:
+                _state.error = error
+            if books is not None:
+                _state.books = books
+            if progress is not None:
+                _state.progress = progress
+            _state.running = False
+
     try:
         config.ensure_dirs()
         zip_path = config.ECDICT_DIR / "ecdict-sqlite-28.zip"
         db_path = config.ECDICT_DIR / "stardict.db"
-        if not (db_path.exists() and db_path.stat().st_size > 100_000_000):
-            download_ecdict(zip_path, _state.cancel, _set)
+        if not ecdict_ready():
+            download_ecdict(zip_path, _state.cancel, progress)
             if _state.cancel.is_set():
                 raise JobCancelled()
-            db_path = extract_ecdict(zip_path, config.ECDICT_DIR, _set)
+            db_path = extract_ecdict(zip_path, config.ECDICT_DIR, progress, _state.cancel)
         if _state.cancel.is_set():
             raise JobCancelled()
-        books = build_books_from_ecdict(db_path, config.WORDBOOK_DIR, _set)
+        books = build_books_from_ecdict(db_path, config.WORDBOOK_DIR, progress, _state.cancel)
         if _state.cancel.is_set():
             raise JobCancelled()
-        _set(98, "导入词本到数据库…")
+        progress(98, "导入词本到数据库…")
         loaded = []
         for book in books:
-            res = vocab.load_wordbook(book, overwrite=True)
+            if _state.cancel.is_set():
+                raise JobCancelled()
+            try:
+                res = vocab.load_wordbook(book, overwrite=True, cancel=_state.cancel)
+            except vocab.LoadCancelled as exc:
+                raise JobCancelled() from exc
             loaded.append({"id": res["id"], "name": book["name"], "total": res["total"]})
+        if _state.cancel.is_set():
+            raise JobCancelled()
+        # 成功导入后清理已解压的 zip 包（约 217MB），保留 stardict.db 供后续重建
+        try:
+            zip_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         # 首次构建后如果还没有可用词本，自动把考研大纲设为当前词本
         cur = db.get_setting("active_wordbook", "")
         if cur not in {x["id"] for x in loaded} and any(x["id"] == "kaoyan-5500" for x in loaded):
             db.set_setting("active_wordbook", "kaoyan-5500")
         with _state.lock:
-            _state.books = loaded
-            _state.progress = 100.0
-            _state.status = "done"
-            _state.message = f"已生成并导入 {len(loaded)} 本词本"
-            _state.running = False
+            cancelled = _state.cancel.is_set()
+        if cancelled:
+            finish("cancelled", "已取消")
+        else:
+            finish("done", f"已生成并导入 {len(loaded)} 本词本", books=loaded, progress=100.0)
     except JobCancelled:
-        with _state.lock:
-            _state.status = "cancelled"
-            _state.message = "已取消"
-            _state.running = False
+        finish("cancelled", "已取消")
     except Exception as exc:
         with _state.lock:
-            _state.status = "failed"
-            _state.error = str(exc)[:400]
-            _state.message = "失败"
-            _state.running = False
+            cancelled = _state.cancel.is_set()
+        if cancelled:
+            finish("cancelled", "已取消")
+        else:
+            finish("failed", "失败", error=str(exc)[:400])
+    except BaseException:
+        finish("failed", "失败", error="任务被中断")
+        raise
 
 
 def start_build(raise_if_running: bool = False) -> dict:
-    with _state.lock:
-        if _state.running:
+    """启动构建。若上一次取消的 worker 尚未退出，最多等待 3 秒让其释放后再启动。"""
+    deadline = time.monotonic() + 3.0
+    while True:
+        with _state.lock:
+            if _state.running:
+                if raise_if_running:
+                    raise BuildConflict("构建任务已在进行中")
+                return status()
+            if not _state.stopping:
+                _state.running = True
+                _state.stopping = False
+                _state.status = "running"
+                _state.progress = 0.0
+                _state.error = ""
+                _state.message = "准备下载 ECDICT…"
+                _state.books = []
+                _state.cancel.clear()
+                _state.job_id += 1
+                job_id = _state.job_id
+                break
+        if time.monotonic() >= deadline:
             if raise_if_running:
-                raise BuildConflict("构建任务已在进行中")
+                raise BuildConflict("正在取消上一次构建，请稍候再试")
             return status()
-        _state.running = True
-        _state.status = "running"
-        _state.progress = 0.0
-        _state.error = ""
-        _state.message = "准备下载 ECDICT…"
-        _state.books = []
-        _state.cancel.clear()
-    t = threading.Thread(target=_worker, name="ecdict-builder", daemon=True)
+        time.sleep(0.05)
+    # 非 daemon：关闭应用时 stop_and_join（默认 9 秒）会取消并等待它收尾，避免写入中途被硬杀；
+    # 连接与分块读取超时均为 2 秒，正常取消与关闭等待都远小于 9 秒。
+    t = threading.Thread(target=_worker, args=(job_id,), name="ecdict-builder", daemon=False)
+    with _state.lock:
+        _state.thread = t
     t.start()
     return status()
 
 
+def stop_and_join(timeout: float = 9.0) -> bool:
+    """请求取消并等待 worker 退出（应用关闭时调用，避免后台线程被硬杀）。返回是否已退出。
+
+    默认 9 秒与桌面端 uvicorn 关闭等待一致，覆盖下载/校验/解压等阶段的收尾时间。
+    """
+    cancel()
+    t = _state.thread
+    if t is None or not t.is_alive():
+        return True
+    t.join(timeout)
+    return not t.is_alive()
+
+
+_ready_cache: dict = {"path": "", "mtime": 0.0, "size": -1, "ok": False}
+
+
 def ecdict_ready() -> bool:
-    db = config.ECDICT_DIR / "stardict.db"
-    return db.exists() and db.stat().st_size > 100_000_000
+    """轻量判断 ECDICT 是否可用：只做 stat 变化检测，完整校验结果按文件指纹缓存。"""
+    path = config.ECDICT_DIR / "stardict.db"
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if st.st_size <= 100_000_000:
+        return False
+    key = str(path.resolve())
+    if (_ready_cache["path"] == key and _ready_cache["size"] == st.st_size
+            and _ready_cache["mtime"] == st.st_mtime):
+        return bool(_ready_cache["ok"])
+    ok = _sqlite_usable(path, deep=False)
+    _ready_cache.update({"path": key, "size": st.st_size, "mtime": st.st_mtime, "ok": ok})
+    return ok
 
 
 def local_ref_available() -> list[str]:

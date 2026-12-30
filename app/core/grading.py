@@ -18,9 +18,11 @@ from difflib import SequenceMatcher
 # 中文里常见但不承载语义的虚词/标点，参与匹配只会稀释覆盖率
 ZH_STOP = set("的地得了着过和与及或是在有为以对于把被从向并且但而且还就都也很更最一二三")
 
-# 释义里常见的引导词，去掉后再切词
-ZH_NOISE = re.compile(r"(?:[a-z]+\.|[①②③④⑤]|（[^）]*）|\([^)]*\)|等等)")
+# 释义里常见的引导词，去掉后再切词；括号里的内容作为独立义项保留（不删除）
+ZH_NOISE = re.compile(r"(?:[a-z]+\.|[①②③④⑤]|等等)")
 ZH_SPLIT = re.compile(r"[，,；;、/\|（）()\[\]【】\s]+")
+# 否定前缀：出现在关键词前面时取消该次命中（"不重要"不能算命中"重要"）
+ZH_NEGATIONS = set("不没非未别无莫勿")
 LATIN_SPLIT = re.compile(r"[^a-z0-9']+")
 
 POS_TAGS = {
@@ -101,6 +103,8 @@ def grade_spell(expected: str, answer: str, exchange: str | None = None) -> Spel
     """
     exp = normalize_en(expected)
     got = normalize_en(answer)
+    if not exp:
+        return SpellResult("wrong", 1, distance=0, hint="该词条没有可判定的英文拼写")
     if not got:
         return SpellResult("wrong", 1, distance=len(exp), hint="没写内容")
 
@@ -113,10 +117,18 @@ def grade_spell(expected: str, answer: str, exchange: str | None = None) -> Spel
         return SpellResult("variant", 3, hint=f"这是 {forms[got]} 的变形", matched_form=forms[got])
 
     dist = edit_distance(got, exp)
+    # 相邻字母写反（their -> thier、form -> from）编辑距离恒为 2，必须优先识别，
+    # 不能受短词 limit=1 的限制。
+    if _is_adjacent_swap(got, exp):
+        return SpellResult("near", 2, distance=dist, hint=_near_hint(exp, got))
+
     limit = 1 if len(exp) <= 6 else 2
     # 常见手误：少一个字母、双写辅音、ie/ei 顺序，这类都算"接近"。
     # 但必须保住词头和长度，否则 abanding 之于 abandon 会被误判成对。
     if dist <= limit and _looks_like_typo(got, exp, limit):
+        # 短词末尾多写一个字母恰好构成另一个常见词（though -> thought）不判手滑
+        if _looks_like_other_word(got, exp):
+            return SpellResult("wrong", 1, distance=dist, hint=f"正确答案：{expected}")
         return SpellResult("near", 2, distance=dist, hint=_near_hint(exp, got))
 
     # 也允许"接近某个变形"
@@ -161,6 +173,18 @@ def _looks_like_typo(got: str, expected: str, limit: int) -> bool:
     return _is_adjacent_swap(got, expected)
 
 
+def _looks_like_other_word(got: str, expected: str) -> bool:
+    """短词（<=6）仅在末尾多写一个字母且原词是结果前缀时，视为拼成了另一个词。
+
+    例如 though -> thought：编辑距离 1，但 thought 是独立单词而非手滑。
+    """
+    return (
+        len(expected) <= 6
+        and len(got) == len(expected) + 1
+        and got.startswith(expected)
+    )
+
+
 def _near_hint(expected: str, got: str) -> str:
     if len(got) < len(expected):
         return f"少字母了：{expected}"
@@ -192,6 +216,8 @@ def sense_keywords(trans: str) -> set[str]:
     """
     body, _ = strip_pos(trans)
     body = ZH_NOISE.sub("", body)
+    # 括号里的义项拆成独立片段保留（如 "银行（河岸）" -> 银行 / 河岸）
+    body = body.replace("（", "，").replace("）", "，").replace("(", "，").replace(")", "，")
     parts = [p.strip() for p in ZH_SPLIT.split(body) if p.strip()]
     keys: set[str] = set()
     for p in parts:
@@ -217,6 +243,18 @@ class RecallResult:
         return self.verdict in {"exact", "partial"}
 
 
+def _keyword_hit(keyword: str, answer: str) -> bool:
+    """关键词命中：完整包含，且前面没有否定词（"不重要"不算命中"重要"）。"""
+    start = 0
+    while True:
+        idx = answer.find(keyword, start)
+        if idx < 0:
+            return False
+        if idx == 0 or answer[idx - 1] not in ZH_NEGATIONS:
+            return True
+        start = idx + 1
+
+
 def grade_recall(trans_list: list[str], answer: str) -> RecallResult:
     """中文释义回忆批改。
 
@@ -233,10 +271,10 @@ def grade_recall(trans_list: list[str], answer: str) -> RecallResult:
     if not all_keys:
         return RecallResult("wrong", 1, 0.0, hint="该词条没有中文释义")
 
-    hit = [k for k in all_keys if k in ans]
-    # 反向兜底：用户写了更长的近义描述，覆盖住某个关键词的一部分
-    if not hit:
-        hit = [k for k in all_keys if any(k[i:i + 2] in ans for i in range(len(k) - 1))]
+    hit = []
+    for k in sorted(all_keys):
+        if _keyword_hit(k, ans):
+            hit.append(k)
     missed = sorted(all_keys - set(hit))
     coverage = len(hit) / len(all_keys)
 

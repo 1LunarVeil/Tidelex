@@ -16,7 +16,7 @@ from typing import Callable, Iterator
 
 from . import config, security
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 14
 
 
 def utcnow() -> str:
@@ -277,6 +277,147 @@ def _migration_10(conn) -> None:
         conn.execute("ALTER TABLE role_map ADD COLUMN model TEXT NOT NULL DEFAULT ''")
 
 
+def _migration_11(conn) -> None:
+    """旧库核心表缺列修复（words / cards / reviews / attempts）。
+
+    所有 ALTER 语句均为固定字面量，不拼接任何变量。
+    """
+    if _table_exists(conn, "words"):
+        c = {r["name"] for r in conn.execute("PRAGMA table_info(words)")}
+        if "sw" not in c:
+            conn.execute("ALTER TABLE words ADD COLUMN sw TEXT NOT NULL DEFAULT ''")
+        if "lemma" not in c:
+            conn.execute("ALTER TABLE words ADD COLUMN lemma TEXT")
+        if "ipa_uk" not in c:
+            conn.execute("ALTER TABLE words ADD COLUMN ipa_uk TEXT")
+        if "ipa_us" not in c:
+            conn.execute("ALTER TABLE words ADD COLUMN ipa_us TEXT")
+        if "trans_json" not in c:
+            conn.execute("ALTER TABLE words ADD COLUMN trans_json TEXT NOT NULL DEFAULT '[]'")
+        if "def_en" not in c:
+            conn.execute("ALTER TABLE words ADD COLUMN def_en TEXT")
+        if "pos_json" not in c:
+            conn.execute("ALTER TABLE words ADD COLUMN pos_json TEXT NOT NULL DEFAULT '[]'")
+        if "exchange" not in c:
+            conn.execute("ALTER TABLE words ADD COLUMN exchange TEXT")
+        if "freq_rank" not in c:
+            conn.execute("ALTER TABLE words ADD COLUMN freq_rank INTEGER")
+        if "collins" not in c:
+            conn.execute("ALTER TABLE words ADD COLUMN collins INTEGER")
+        if "oxford" not in c:
+            conn.execute("ALTER TABLE words ADD COLUMN oxford INTEGER")
+        if "tags" not in c:
+            conn.execute("ALTER TABLE words ADD COLUMN tags TEXT NOT NULL DEFAULT ''")
+        if "is_phrase" not in c:
+            conn.execute("ALTER TABLE words ADD COLUMN is_phrase INTEGER NOT NULL DEFAULT 0")
+        conn.execute(
+            "UPDATE words SET sw = lower(headword) WHERE sw = '' AND headword != ''"
+        )
+    if _table_exists(conn, "cards"):
+        c = {r["name"] for r in conn.execute("PRAGMA table_info(cards)")}
+        if "state" not in c:
+            conn.execute("ALTER TABLE cards ADD COLUMN state INTEGER NOT NULL DEFAULT 1")
+        if "step" not in c:
+            conn.execute("ALTER TABLE cards ADD COLUMN step INTEGER")
+        if "stability" not in c:
+            conn.execute("ALTER TABLE cards ADD COLUMN stability REAL")
+        if "difficulty" not in c:
+            conn.execute("ALTER TABLE cards ADD COLUMN difficulty REAL")
+        if "due" not in c:
+            conn.execute("ALTER TABLE cards ADD COLUMN due TEXT NOT NULL DEFAULT ''")
+        if "last_review" not in c:
+            conn.execute("ALTER TABLE cards ADD COLUMN last_review TEXT")
+        if "reps" not in c:
+            conn.execute("ALTER TABLE cards ADD COLUMN reps INTEGER NOT NULL DEFAULT 0")
+        if "lapses" not in c:
+            conn.execute("ALTER TABLE cards ADD COLUMN lapses INTEGER NOT NULL DEFAULT 0")
+        if "suspended" not in c:
+            conn.execute("ALTER TABLE cards ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0")
+        if "created_at" not in c:
+            conn.execute("ALTER TABLE cards ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
+        conn.execute("UPDATE cards SET due = '1970-01-01T00:00:00+00:00' WHERE due = ''")
+    if _table_exists(conn, "reviews"):
+        c = {r["name"] for r in conn.execute("PRAGMA table_info(reviews)")}
+        if "rating" not in c:
+            conn.execute("ALTER TABLE reviews ADD COLUMN rating INTEGER NOT NULL DEFAULT 1")
+        if "mode" not in c:
+            conn.execute("ALTER TABLE reviews ADD COLUMN mode TEXT NOT NULL DEFAULT 'spell'")
+        if "correct" not in c:
+            conn.execute("ALTER TABLE reviews ADD COLUMN correct INTEGER NOT NULL DEFAULT 1")
+        if "elapsed_ms" not in c:
+            conn.execute("ALTER TABLE reviews ADD COLUMN elapsed_ms INTEGER NOT NULL DEFAULT 0")
+        if "answer" not in c:
+            conn.execute("ALTER TABLE reviews ADD COLUMN answer TEXT")
+        if "reviewed_at" not in c:
+            conn.execute("ALTER TABLE reviews ADD COLUMN reviewed_at TEXT NOT NULL DEFAULT ''")
+        if "client_token" not in c:
+            conn.execute("ALTER TABLE reviews ADD COLUMN client_token TEXT NOT NULL DEFAULT ''")
+    if _table_exists(conn, "attempts"):
+        c = {r["name"] for r in conn.execute("PRAGMA table_info(attempts)")}
+        if "review_id" not in c:
+            conn.execute("ALTER TABLE attempts ADD COLUMN review_id INTEGER")
+        if "kind" not in c:
+            conn.execute("ALTER TABLE attempts ADD COLUMN kind TEXT NOT NULL DEFAULT ''")
+        if "prompt" not in c:
+            conn.execute("ALTER TABLE attempts ADD COLUMN prompt TEXT NOT NULL DEFAULT ''")
+        if "expected" not in c:
+            conn.execute("ALTER TABLE attempts ADD COLUMN expected TEXT NOT NULL DEFAULT ''")
+        if "answer" not in c:
+            conn.execute("ALTER TABLE attempts ADD COLUMN answer TEXT NOT NULL DEFAULT ''")
+        if "verdict" not in c:
+            conn.execute("ALTER TABLE attempts ADD COLUMN verdict TEXT NOT NULL DEFAULT ''")
+        if "score" not in c:
+            conn.execute("ALTER TABLE attempts ADD COLUMN score REAL")
+        if "feedback_json" not in c:
+            conn.execute("ALTER TABLE attempts ADD COLUMN feedback_json TEXT")
+        if "created_at" not in c:
+            conn.execute("ALTER TABLE attempts ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
+
+
+def _migration_12(conn) -> None:
+    """词本成员支持按词本隔离释义/音标/词形覆盖。"""
+    if not _table_exists(conn, "wordbook_entries"):
+        return
+    c = {r["name"] for r in conn.execute("PRAGMA table_info(wordbook_entries)")}
+    if "trans_json" not in c:
+        conn.execute("ALTER TABLE wordbook_entries ADD COLUMN trans_json TEXT")
+    if "pos_json" not in c:
+        conn.execute("ALTER TABLE wordbook_entries ADD COLUMN pos_json TEXT")
+    if "ipa_uk" not in c:
+        conn.execute("ALTER TABLE wordbook_entries ADD COLUMN ipa_uk TEXT")
+    if "ipa_us" not in c:
+        conn.execute("ALTER TABLE wordbook_entries ADD COLUMN ipa_us TEXT")
+    if "exchange" not in c:
+        conn.execute("ALTER TABLE wordbook_entries ADD COLUMN exchange TEXT")
+    if "tags" not in c:
+        conn.execute("ALTER TABLE wordbook_entries ADD COLUMN tags TEXT")
+
+
+def _migration_13(conn) -> None:
+    """reviews 增加 client_token 幂等键与唯一索引。"""
+    if not _table_exists(conn, "reviews"):
+        return
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(reviews)")}
+    if "client_token" not in cols:
+        conn.execute("ALTER TABLE reviews ADD COLUMN client_token TEXT NOT NULL DEFAULT ''")
+    conn.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS idx_reviews_client_token
+           ON reviews(client_token) WHERE client_token <> ''"""
+    )
+
+
+def _migration_14(conn) -> None:
+    """plan_adjustments 记录来源 feedback_id。"""
+    if not _table_exists(conn, "plan_adjustments"):
+        return
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(plan_adjustments)")}
+    if "feedback_id" not in cols:
+        conn.execute(
+            "ALTER TABLE plan_adjustments ADD COLUMN feedback_id INTEGER "
+            "REFERENCES feedback(id) ON DELETE SET NULL"
+        )
+
+
 MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migration_1),
     (2, _migration_2),
@@ -288,6 +429,10 @@ MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (8, _migration_8),
     (9, _migration_9),
     (10, _migration_10),
+    (11, _migration_11),
+    (12, _migration_12),
+    (13, _migration_13),
+    (14, _migration_14),
 ]
 assert MIGRATIONS[-1][0] == SCHEMA_VERSION
 
@@ -314,6 +459,14 @@ def _set_user_version(conn, version: int) -> None:
         conn.execute("PRAGMA user_version = 9")
     elif version == 10:
         conn.execute("PRAGMA user_version = 10")
+    elif version == 11:
+        conn.execute("PRAGMA user_version = 11")
+    elif version == 12:
+        conn.execute("PRAGMA user_version = 12")
+    elif version == 13:
+        conn.execute("PRAGMA user_version = 13")
+    elif version == 14:
+        conn.execute("PRAGMA user_version = 14")
 
 
 def current_schema_version(conn) -> int:
@@ -333,30 +486,155 @@ def apply_migrations(conn) -> int:
     return version
 
 
-def _exec_schema_tolerant(conn, schema: str) -> None:
-    """逐条执行 schema；旧库缺列导致索引创建失败时先跳过，迁移后再建。"""
-    for stmt in schema.split(";"):
-        stmt = stmt.strip()
-        if not stmt:
+def _table_columns(conn, table: str) -> set[str]:
+    """固定表名字面量分支读取列名（不接受外部输入）。"""
+    if table == "words":
+        rows = conn.execute("PRAGMA table_info(words)").fetchall()
+    elif table == "wordbooks":
+        rows = conn.execute("PRAGMA table_info(wordbooks)").fetchall()
+    elif table == "wordbook_entries":
+        rows = conn.execute("PRAGMA table_info(wordbook_entries)").fetchall()
+    elif table == "cards":
+        rows = conn.execute("PRAGMA table_info(cards)").fetchall()
+    elif table == "reviews":
+        rows = conn.execute("PRAGMA table_info(reviews)").fetchall()
+    elif table == "attempts":
+        rows = conn.execute("PRAGMA table_info(attempts)").fetchall()
+    elif table == "sentences":
+        rows = conn.execute("PRAGMA table_info(sentences)").fetchall()
+    elif table == "plan_adjustments":
+        rows = conn.execute("PRAGMA table_info(plan_adjustments)").fetchall()
+    else:
+        rows = []
+    return {r["name"] for r in rows}
+
+
+def _verify_core_schema(conn) -> None:
+    """迁移完成后校验核心列与索引齐全，避免带病运行。"""
+    missing: list[str] = []
+    checks = (
+        ("words", ("id", "headword", "sw", "ipa_uk", "ipa_us", "trans_json", "pos_json",
+                   "exchange", "freq_rank", "tags", "is_phrase")),
+        ("wordbooks", ("id", "name", "description", "kind", "word_count", "created_at", "source")),
+        ("wordbook_entries", ("wordbook_id", "word_id", "seq", "trans_json", "pos_json")),
+        ("cards", ("id", "wordbook_id", "word_id", "state", "step", "stability",
+                   "difficulty", "due", "last_review", "reps", "lapses", "suspended", "created_at")),
+        ("reviews", ("id", "card_id", "rating", "mode", "correct", "elapsed_ms",
+                     "answer", "reviewed_at", "client_token")),
+        ("attempts", ("id", "review_id", "kind", "prompt", "expected", "answer",
+                      "verdict", "score", "feedback_json", "created_at")),
+        ("plan_adjustments", ("id", "date", "before_json", "after_json", "status", "feedback_id")),
+        ("sentences", ("id", "en", "zh", "source", "level", "notes", "created_at",
+                       "word_count", "practice_count", "best_score", "last_practiced",
+                       "zh_engine", "favorite")),
+    )
+    for table, required in checks:
+        if not _table_exists(conn, table):
+            missing.append(f"表 {table}")
             continue
-        try:
-            conn.execute(stmt)
-        except sqlite3.OperationalError as exc:
-            msg = str(exc).lower()
-            if "no such column" in msg or "already exists" in msg:
-                continue
-            raise
+        have = _table_columns(conn, table)
+        for col in required:
+            if col not in have:
+                missing.append(f"{table}.{col}")
+    indexes = {
+        r["name"] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index'"
+        ).fetchall()
+    }
+    for idx in (
+        "idx_cards_due", "idx_wbe_wordbook", "idx_reviews_time", "idx_reviews_card",
+        "idx_reviews_client_token", "idx_attempts_kind", "idx_words_headword",
+        "idx_sentences_source", "idx_spractice_sentence", "idx_ai_logs_created",
+        "idx_ai_word_cards_key",
+    ):
+        if idx not in indexes:
+            missing.append(f"索引 {idx}")
+    if missing:
+        raise RuntimeError(
+            "数据库迁移不完整，缺少：" + "、".join(missing[:12])
+            + "。请先备份 english.db，再尝试重新打开；仍失败请重置数据库。"
+        )
+
+
+def _ensure_legacy_tables(conn) -> None:
+    """旧库可能缺少部分新表（如 role_map）；迁移前先补缺表，不改已有表结构。"""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS wordbooks (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT 'builtin', word_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS wordbook_entries (
+            wordbook_id TEXT NOT NULL, word_id INTEGER NOT NULL,
+            seq INTEGER NOT NULL DEFAULT 0, sense_rank INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (wordbook_id, word_id)
+        );
+        CREATE TABLE IF NOT EXISTS sentence_practice (
+            id INTEGER PRIMARY KEY, sentence_id INTEGER NOT NULL, direction TEXT NOT NULL,
+            answer TEXT NOT NULL DEFAULT '', score REAL, engine TEXT NOT NULL DEFAULT '',
+            feedback_json TEXT, created_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS sentence_words (
+            sentence_id INTEGER NOT NULL, word_id INTEGER NOT NULL,
+            PRIMARY KEY (sentence_id, word_id)
+        );
+        CREATE TABLE IF NOT EXISTS exams (
+            id INTEGER PRIMARY KEY, exam_date TEXT NOT NULL, paper TEXT NOT NULL DEFAULT '',
+            qtype TEXT NOT NULL, total INTEGER NOT NULL, correct INTEGER NOT NULL,
+            causes TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS ai_logs (
+            id INTEGER PRIMARY KEY, role TEXT NOT NULL, provider TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '', ok INTEGER NOT NULL DEFAULT 0,
+            elapsed_ms INTEGER NOT NULL DEFAULT 0, prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            out_tokens INTEGER NOT NULL DEFAULT 0, fallback TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT '',
+            estimated INTEGER NOT NULL DEFAULT 0, est_cost REAL NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY, value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS role_map (
+            role TEXT PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL DEFAULT ''
+        );
+        """
+    )
+
+
+_initialized_key: str | None = None
 
 
 def init_db() -> None:
+    """建库/迁移：新库直接执行完整 schema；旧库先幂等补表补列再补索引。
+
+    同一进程内对同一 DB 路径只实际执行一次（desktop_entry 与 FastAPI lifespan
+    会各调用一次，第二次直接跳过）。
+    """
+    global _initialized_key
+    key = str(Path(config.DB_PATH).resolve())
+    if _initialized_key == key and Path(config.DB_PATH).exists():
+        return
+    _init_db_impl()
+    _initialized_key = key
+
+
+def _init_db_impl() -> None:
     config.ensure_dirs()
     schema = config.SCHEMA_PATH.read_text(encoding="utf-8")
     conn = connect()
     try:
-        # 旧库：先补列（迁移），再补齐索引/新表
-        _exec_schema_tolerant(conn, schema)
-        apply_migrations(conn)
-        _exec_schema_tolerant(conn, schema)
+        if _table_exists(conn, "words"):
+            # 旧库：先补缺失的新表/缺列（幂等迁移），再执行固定 schema 建索引
+            _ensure_legacy_tables(conn)
+            apply_migrations(conn)
+            conn.executescript(schema)
+        else:
+            # 新库：按完整 schema 建表（保留外键/索引定义），再登记版本
+            conn.executescript(schema)
+            apply_migrations(conn)
+        _verify_core_schema(conn)
         conn.commit()
     finally:
         conn.close()

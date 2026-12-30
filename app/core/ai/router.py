@@ -94,11 +94,18 @@ def get_provider(name: str) -> Provider | None:
     return None
 
 
-def save_provider(payload: dict) -> None:
+def _normalize_base(url: str) -> str:
+    return (url or "").strip().rstrip("/")
+
+
+def save_provider(payload: dict) -> dict:
     """新增或更新端点。
 
     payload 里没有 api_key 字段（None）表示不改动已存密钥；
     传入空字符串表示清除密钥；传入明文表示加密后覆盖。
+    若 base_url 或 kind 发生变化且本次未显式提交新密钥，则清空旧 Key，
+    防止已存密钥被引向新主机外泄（与备份恢复逻辑一致）。
+    返回 {"key_cleared": bool}。
     """
     name = payload["name"]
     existing = None
@@ -107,15 +114,36 @@ def save_provider(payload: dict) -> None:
         if row:
             existing = dict(row)
 
+    new_base = payload.get("base_url", existing.get("base_url", "") if existing else "")
+    new_base = _normalize_base(str(new_base))
+    new_kind = payload.get("kind", existing.get("kind", "local") if existing else "local")
+    new_kind = "cloud" if new_kind == "cloud" else "local"
+    if new_base:
+        try:
+            client.validate_base_url(new_base, resolve_dns=False)
+        except client.AIUnavailable as exc:
+            raise ValueError(str(exc)) from exc
+
+    base_changed = bool(existing) and _normalize_base(existing.get("base_url") or "") != new_base
+    kind_changed = bool(existing) and (existing.get("kind") or "local") != new_kind
+    explicit_key = "api_key" in payload and payload.get("api_key") is not None
+    key_cleared = False
+
     # 未传 api_key 字段：原有密文保持不变（编辑其他字段时不会清掉 Key）
-    if "api_key" in payload and payload.get("api_key") is not None:
+    if explicit_key:
         plain = str(payload.get("api_key") or "").strip()
         if plain:
             key_enc = security.encrypt_key(plain)
         else:
             key_enc = ""
+            if existing and existing.get("api_key_enc"):
+                key_cleared = True
     elif existing:
-        key_enc = existing.get("api_key_enc") or ""
+        if base_changed or kind_changed:
+            key_enc = ""
+            key_cleared = bool(existing.get("api_key_enc"))
+        else:
+            key_enc = existing.get("api_key_enc") or ""
     else:
         key_enc = ""
 
@@ -128,8 +156,8 @@ def save_provider(payload: dict) -> None:
     fields = {
         "name": name,
         "label": payload.get("label", existing.get("label", "") if existing else ""),
-        "kind": payload.get("kind", existing.get("kind", "local") if existing else "local"),
-        "base_url": payload["base_url"] if "base_url" in payload else existing.get("base_url", ""),
+        "kind": new_kind,
+        "base_url": new_base,
         "api_key": "",
         "api_key_enc": key_enc,
         "model": payload.get("model", existing.get("model", "") if existing else ""),
@@ -158,15 +186,13 @@ def save_provider(payload: dict) -> None:
                  consent_at=excluded.consent_at""",
             fields,
         )
+    return {"key_cleared": key_cleared}
 
 
 def delete_provider(name: str) -> None:
     with db.get_db() as conn:
         conn.execute("DELETE FROM providers WHERE name = ?", (name,))
         conn.execute("DELETE FROM role_map WHERE provider = ?", (name,))
-        conn.execute(
-            "UPDATE role_map SET provider = '' WHERE provider = ?", (name,)
-        )
 
 
 def role_map() -> dict[str, str]:
@@ -182,14 +208,29 @@ def role_models() -> dict[str, str]:
 
 
 def set_role(role: str, provider: str, model: str | None = None) -> None:
+    known_roles = {r["key"] for r in config.ROLES}
+    if role not in known_roles:
+        raise ValueError("未知角色")
     with db.get_db() as conn:
+        if provider:
+            exists = conn.execute(
+                "SELECT 1 FROM providers WHERE name = ?", (provider,)
+            ).fetchone()
+            if not exists:
+                raise ValueError("端点不存在")
+        if model is None:
+            row = conn.execute(
+                "SELECT model FROM role_map WHERE role = ?", (role,)
+            ).fetchone()
+            keep_model = row["model"] if row else ""
+        else:
+            keep_model = model.strip()[:200]
         conn.execute(
-            "INSERT INTO role_map(role, provider) VALUES (?, ?) "
-            "ON CONFLICT(role) DO UPDATE SET provider = excluded.provider",
-            (role, provider),
+            "INSERT INTO role_map(role, provider, model) VALUES (?, ?, ?) "
+            "ON CONFLICT(role) DO UPDATE SET provider = excluded.provider, "
+            "model = excluded.model",
+            (role, provider, keep_model),
         )
-        if model is not None:
-            conn.execute("UPDATE role_map SET model = ? WHERE role = ?", (model.strip(), role))
 
 
 def _candidates(role: str) -> list[Provider]:
@@ -210,6 +251,7 @@ def _candidates(role: str) -> list[Provider]:
 
 _budget_lock = threading.Lock()
 _reserved_tokens = 0
+_reserved_cost = 0.0
 
 
 def _price_for_model(p: Provider, model: str) -> tuple[float, float]:
@@ -263,28 +305,38 @@ def budget_state() -> dict:
     cost_limit = db.get_float_setting("budget_daily_cost", 0.0)
     currency = db.get_setting("price_currency", "CNY")
     over_tokens = token_limit > 0 and (usage["tokens"] + _reserved_tokens) >= token_limit
-    over_cost = cost_limit > 0 and usage["cost"] >= cost_limit
+    over_cost = cost_limit > 0 and (usage["cost"] + _reserved_cost) >= cost_limit
     return {
         **usage,
         "token_limit": token_limit,
         "cost_limit": cost_limit,
         "currency": currency,
         "reserved_tokens": _reserved_tokens,
+        "reserved_cost": round(_reserved_cost, 6),
         "exceeded": bool(over_tokens or over_cost),
         "reason": "tokens" if over_tokens else ("cost" if over_cost else ""),
     }
 
 
-def _reserve(tokens: int) -> None:
-    global _reserved_tokens
+def _would_exceed_cost(budget: dict, extra: float) -> bool:
+    limit = float(budget.get("cost_limit") or 0)
+    if limit <= 0:
+        return False
+    return (float(budget.get("cost") or 0) + float(budget.get("reserved_cost") or 0) + extra) >= limit
+
+
+def _reserve(tokens: int, cost: float = 0.0) -> None:
+    global _reserved_tokens, _reserved_cost
     with _budget_lock:
         _reserved_tokens += max(0, tokens)
+        _reserved_cost += max(0.0, cost)
 
 
-def _release(tokens: int) -> None:
-    global _reserved_tokens
+def _release(tokens: int, cost: float = 0.0) -> None:
+    global _reserved_tokens, _reserved_cost
     with _budget_lock:
         _reserved_tokens = max(0, _reserved_tokens - max(0, tokens))
+        _reserved_cost = max(0.0, round(_reserved_cost - max(0.0, cost), 6))
 
 
 def _log(
@@ -316,6 +368,7 @@ def ask(
     json_schema: dict | None = None,
     stream: bool = False,
     allow_cloud: bool = False,
+    timeout: float | None = None,
 ) -> client.ChatResult | None:
     """按角色调用 AI。全部端点失败返回 None，由调用方走规则兜底。
 
@@ -344,23 +397,26 @@ def ask(
             errors.append(f"{p.name}: 尚未允许云端外发")
             _log(role, p, False, 0, "consent", "云端未授权：未同意外发学习数据")
             continue
-        if is_cloud and budget["exceeded"]:
-            fallback_chain.append("budget")
-            _log(role, p, False, 0, "budget", f"每日预算已用完（{budget['reason']}）")
-            continue
 
         out_budget = max_tokens or p.max_tokens or client.guess_max_tokens(model)
         reservation = 0
+        reservation_cost = 0.0
         if is_cloud:
             reservation = client.estimate_messages_tokens(messages) + out_budget
-            _reserve(reservation)
+            reservation_cost = _estimate_cost(p, model, reservation, 0)
+            if budget["exceeded"] or _would_exceed_cost(budget, reservation_cost):
+                fallback_chain.append("budget")
+                _log(role, p, False, 0, "budget", f"每日预算已用完（{budget['reason'] or 'cost'}）")
+                continue
+            _reserve(reservation, reservation_cost)
         try:
+            effective_timeout = float(timeout) if timeout else float(p.read_timeout or p.timeout)
             res = client.chat(
                 p.base_url, model, messages,
-                api_key=p.api_key, timeout=p.read_timeout or p.timeout,
+                api_key=p.api_key, timeout=effective_timeout,
                 json_mode=json_mode, temperature=temperature,
                 max_tokens=out_budget, json_schema=json_schema,
-                connect_timeout=p.connect_timeout, read_timeout=p.read_timeout or p.timeout,
+                connect_timeout=p.connect_timeout, read_timeout=effective_timeout,
                 stream=stream, ca_file=db.get_setting("custom_ca_file", ""),
             )
             pt = res.prompt_tokens
@@ -383,8 +439,8 @@ def ask(
             _log(role, p, False, 0, "degraded", msg)
             fallback_chain.append(p.kind or "local")
         finally:
-            if reservation:
-                _release(reservation)
+            if reservation or reservation_cost:
+                _release(reservation, reservation_cost)
 
     _log(role, None, False, 0, "none", "；".join(errors)[:400])
     return None

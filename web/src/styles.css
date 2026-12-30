@@ -9,7 +9,7 @@
   --ink: #1f1f1d;
   --ink-2: #4a4a45;
   --ink-3: #6b6b66;
-  --muted: #8a8a83;
+  --muted: #6b6b66;
   --accent: #0f6e56;
   --accent-dark: #0d5c48;
   --accent-soft: #e1f5ee;
@@ -326,6 +326,12 @@ button, input, select, textarea {
   color: var(--ink);
   transition: border-color 0.12s, background 0.12s, transform 0.06s;
   white-space: nowrap;
+  max-width: 100%;
+}
+
+@media (max-width: 1040px) {
+  .study .grid-4 { grid-template-columns: repeat(2, 1fr); }
+  .study .btn { white-space: normal; }
 }
 
 .btn:hover { border-color: #c9c7bd; }
@@ -722,10 +728,29 @@ pre.report {
 .fade-in { animation: fade 0.18s ease; }
 @keyframes fade { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; } }
 
-@media (max-width: 960px) {
-  .shell { grid-template-columns: 212px minmax(0, 1fr); }
-  .shell.chat-collapsed { grid-template-columns: 212px minmax(0, 1fr); }
-  .chat-col { display: none; }
+/* 窄窗口：AI 助教改为右侧抽屉，仍可通过侧栏按钮展开/收起，不再永久隐藏 */
+@media (max-width: 1040px) {
+  .shell { grid-template-columns: 212px minmax(0, 1fr) 300px; }
+  .shell.chat-collapsed { grid-template-columns: 212px minmax(0, 1fr) 44px; }
+  .main { padding: 22px 20px 50px; }
+  .grid-4 { grid-template-columns: repeat(2, 1fr); }
+  .grid-3 { grid-template-columns: repeat(2, 1fr); }
+}
+
+@media (max-width: 900px) {
+  .shell, .shell.chat-collapsed { grid-template-columns: 212px minmax(0, 1fr); }
+  .chat-col {
+    position: fixed;
+    top: 0;
+    right: 0;
+    width: min(360px, 86vw);
+    z-index: 60;
+    box-shadow: -8px 0 24px rgba(31, 31, 29, 0.16);
+  }
+  .chat-col.collapsed {
+    width: 44px;
+    box-shadow: none;
+  }
 }
 
 @media (max-width: 780px) {
@@ -733,7 +758,28 @@ pre.report {
   .sidebar { flex-direction: row; overflow-x: auto; padding: 8px; }
   .brand, .sidebar-foot { display: none; }
   .main { padding: 16px; }
+  .grid-4, .grid-3 { grid-template-columns: 1fr; }
 }
 
 /* 侧栏 AI 状态标签 */
 .nav-item .tag { margin-left: auto; }
+
+/* 顶部非阻塞提示条（刷新失败等），不卸载当前页面 */
+.toast-bar {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(680px, 90vw);
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-line);
+  color: #412402;
+  font-size: 12.5px;
+  box-shadow: var(--shadow);
+}

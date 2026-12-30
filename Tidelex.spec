@@ -7,7 +7,7 @@
 - 不打包：edge-tts、用户词本、ECDICT、data/、.venv、测试
 """
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_all, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
 
 ROOT = Path(SPECPATH).resolve()
 
@@ -48,18 +48,43 @@ hiddenimports = [
     "clr_loader",
 ]
 
-# pywebview 整包收集（含 winforms 宿主与 edgechromium）
-for pkg in ("webview",):
-    d, b, h = collect_all(pkg)
-    datas += d
-    binaries += b
-    hiddenimports += h
+# pywebview：只收集 Windows 运行所需资源（lib 原生库 + js），不打包其它平台源码
+datas += collect_data_files("webview", subdir="lib")
+datas += collect_data_files("webview", subdir="js")
+binaries += collect_dynamic_libs("webview")
+hiddenimports += [
+    "webview",
+    "webview.util",
+    "webview.window",
+    "webview.event",
+    "webview.guilib",
+    "webview.http",
+    "webview.menu",
+    "webview.screen",
+    "webview.state",
+    "webview.localization",
+    "webview.dom",
+    "webview.dom.dom",
+    "webview.dom.element",
+    "webview.dom.event",
+    "webview.dom.propsdict",
+    "webview.platforms.edgechromium",
+    "webview.platforms.winforms",
+]
 
-# uvicorn / fastapi 子模块
-hiddenimports += collect_submodules("uvicorn")
-hiddenimports += collect_submodules("fastapi")
-hiddenimports += collect_submodules("starlette")
-hiddenimports += collect_submodules("anyio")
+# uvicorn / fastapi 子模块（排除测试客户端与 pytest 插件）
+hiddenimports += collect_submodules(
+    "uvicorn", filter=lambda name: "test" not in name
+)
+hiddenimports += collect_submodules(
+    "fastapi", filter=lambda name: "test" not in name
+)
+hiddenimports += collect_submodules(
+    "starlette", filter=lambda name: "test" not in name
+)
+hiddenimports += collect_submodules(
+    "anyio", filter=lambda name: "pytest" not in name
+)
 hiddenimports += collect_submodules("clr_loader")
 hiddenimports += collect_submodules("pythonnet")
 
@@ -73,9 +98,16 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        "tkinter", "matplotlib", "numpy", "PIL", "pytest", "IPython",
-        "sounddevice", "scipy", "pandas",
+        "tkinter", "matplotlib", "numpy", "PIL", "pytest", "_pytest", "pluggy",
+        "iniconfig", "pygments", "httpx", "httpcore", "h11", "setuptools",
+        "pkg_resources", "IPython", "sounddevice", "scipy", "pandas",
+        "watchfiles", "yaml", "dotenv", "colorama",
+        "PyInstaller", "altgraph", "pefile", "win32ctypes", "packaging", "ordlookup",
         "edge_tts", "aiohttp",  # 首版 exe 不打包 edge-tts
+        # pywebview 非 Windows 平台模块（guilib 按平台分支导入，Windows 不需要）
+        "webview.platforms.android", "webview.platforms.cocoa",
+        "webview.platforms.gtk", "webview.platforms.qt",
+        "webview.platforms.cef", "webview.platforms.mshtml",
     ],
     noarchive=False,
     optimize=0,

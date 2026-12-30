@@ -43,9 +43,19 @@ export default function ReviewPage({ wordbookId }: Props) {
     load()
   }, [load])
 
+  useEffect(() => {
+    const today = new Date().toLocaleDateString('sv-SE')
+    if (exDate && exDate > today) setExDate(today)
+  }, [exDate])
+
   const addExam = async () => {
-    if (exTotal <= 0 || exCorrect < 0 || exCorrect > exTotal) {
-      setError('请填写有效的题数与正确数（正确数不能大于总题数）')
+    if (!Number.isFinite(exTotal) || !Number.isFinite(exCorrect)
+      || exTotal <= 0 || exCorrect < 0 || exCorrect > exTotal || exTotal > 500) {
+      setError('请填写有效的题数与正确数（总题数 1–500，正确数 0–总题数）')
+      return
+    }
+    if (exDate && exDate > new Date().toLocaleDateString('sv-SE')) {
+      setError('记录日期不能晚于今天')
       return
     }
     setExBusy(true)
@@ -167,10 +177,11 @@ export default function ReviewPage({ wordbookId }: Props) {
         <div className="row" style={{ fontSize: 13 }}>
           <span>今日作答 <strong>{ov.today.reviews}</strong> 次</span>
           <span>答错 <strong>{ov.today.wrong}</strong> 次</span>
-          <span>学习时长约 <strong>{ov.today.minutes}</strong> 分钟</span>
+          <span>单词作答时长约 <strong>{ov.today.minutes}</strong> 分钟</span>
           <span>
             翻译批改（30 天）<strong>{tr.total}</strong> 次
-            {tr.avg_score !== null ? ` · 均分 ${tr.avg_score}` : ''}
+            {tr.ai_count > 0 && tr.avg_score_ai !== null ? ` · AI 均分 ${tr.avg_score_ai}` : ''}
+            {tr.rule_count > 0 && tr.avg_score_rule !== null ? ` · 规则均分 ${tr.avg_score_rule}` : ''}
             {tr.total > 0 ? ` · AI ${tr.ai_count} / 规则 ${tr.rule_count}` : ''}
           </span>
         </div>
@@ -279,9 +290,9 @@ export default function ReviewPage({ wordbookId }: Props) {
             <input
               type="number"
               min={1}
-              max={200}
-              value={exTotal}
-              onChange={(e) => setExTotal(Number(e.target.value))}
+              max={500}
+              value={Number.isFinite(exTotal) ? exTotal : ''}
+              onChange={(e) => setExTotal(e.target.value === '' ? NaN : Number(e.target.value))}
             />
           </div>
           <div className="field">
@@ -289,9 +300,9 @@ export default function ReviewPage({ wordbookId }: Props) {
             <input
               type="number"
               min={0}
-              max={200}
-              value={exCorrect}
-              onChange={(e) => setExCorrect(Number(e.target.value))}
+              max={500}
+              value={Number.isFinite(exCorrect) ? exCorrect : ''}
+              onChange={(e) => setExCorrect(e.target.value === '' ? NaN : Number(e.target.value))}
             />
           </div>
           <div className="field">
@@ -331,13 +342,20 @@ export default function ReviewPage({ wordbookId }: Props) {
       {stats.error_tags.length > 0 && (
         <div className="card">
           <div className="card-title">真题错因</div>
+          <div className="note" style={{ marginBottom: 8 }}>
+            按「套卷-错因」计数（套数 / 近 30 天套卷）；括号内为错题数加权的失分占比
+            （每套卷的错题数归给第一个错因，各标签合计不超过 100%）。
+          </div>
           {stats.error_tags.map((t) => (
             <div className="bar-row" key={t.tag}>
               <span className="name">{t.tag}</span>
               <span className="track">
                 <i style={{ width: `${(t.count / stats.error_tags[0].count) * 100}%`, background: 'var(--bad)' }} />
               </span>
-              <span className="val">{t.count}</span>
+              <span className="val">
+                {t.count} 套{t.wrong_questions !== undefined ? ` / 错 ${t.wrong_questions} 题` : ''}
+                {t.wrong_share !== undefined ? `（${t.wrong_share}%）` : ''}
+              </span>
             </div>
           ))}
         </div>

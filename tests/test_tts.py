@@ -67,8 +67,6 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "WORDBOOK_DIR", tmp_path / "wordbooks")
     monkeypatch.setattr(config, "TTS_DIR", tmp_path / "tts")
-    monkeypatch.setattr(config, "RECORD_DIR", tmp_path / "recordings")
-    monkeypatch.setattr(config, "MODEL_DIR", tmp_path / "models")
     monkeypatch.setattr(config, "SCHEMA_PATH", schema)
     monkeypatch.setattr(dbmod.config, "DB_PATH", db_file)
     monkeypatch.setattr(dbmod.config, "SCHEMA_PATH", schema)
@@ -121,11 +119,11 @@ class TestTTSEndpoint:
 
 
 class TestProxyBypass:
-    def test_proxy_env_removed_during_edge_call(self, monkeypatch):
-        """edge-tts 调用期间，代理相关的环境变量必须被摘掉。
+    def test_proxy_env_not_mutated_during_edge_call(self, monkeypatch):
+        """edge-tts 调用不得修改进程级代理环境变量（避免与其他线程竞态）。
 
-        aiohttp 会把 proxy="" 当成"未设置"，回落到 HTTP_PROXY，
-        于是本地代理转发微软语音服务时拿 502。
+        aiohttp 在 proxy 参数非 None 时不走 trust_env 分支；这里显式传 proxy=""
+        以跳过环境代理，同时保持 os.environ 只读。
         """
         import os
 
@@ -133,6 +131,7 @@ class TestProxyBypass:
 
         class FakeCommunicate:
             def __init__(self, text, voice, rate=None, **kw):
+                captured["proxy"] = kw.get("proxy", "<missing>")
                 captured["proxy_env"] = {
                     k: os.environ.get(k)
                     for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
@@ -153,10 +152,8 @@ class TestProxyBypass:
             tts._edge_synthesize("hello", "en-US-AriaNeural", 0, tts.cache_path("_proxytest", "v", 0))
         )
 
-        for k, v in captured["proxy_env"].items():
-            assert v is None, f"{k} 没被摘掉，请求会走代理"
-
-        # 调用结束后环境要恢复，不能影响到别的东西
+        assert captured["proxy"] == ""
+        assert captured["proxy_env"]["HTTP_PROXY"] == "http://127.0.0.1:7890"
         assert os.environ.get("HTTP_PROXY") == "http://127.0.0.1:7890"
 
         tts.cache_path("_proxytest", "v", 0).unlink(missing_ok=True)

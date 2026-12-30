@@ -12,6 +12,7 @@ $ErrorActionPreference = "Stop"
 if ([string]::IsNullOrWhiteSpace($TargetExe)) {
   $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
   $candidates = @(
+    (Join-Path $env:LOCALAPPDATA "Programs\Tidelex\Tidelex.exe"),
     (Join-Path $root "dist\Tidelex\Tidelex.exe"),
     (Join-Path $root "Tidelex\Tidelex.exe"),
     (Join-Path $root "Tidelex.exe")

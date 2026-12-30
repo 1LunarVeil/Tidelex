@@ -278,7 +278,8 @@ class TestTidelexRename:
         iss = (root / "scripts" / "installer" / "Tidelex.iss").read_text(encoding="utf-8")
         assert "PrivilegesRequired=lowest" in iss
         assert "DefaultDirName={localappdata}\\Programs\\Tidelex" in iss
-        assert "AppMutex=Global\\TidelexSingleInstance_v1" in iss
+        assert "Global\\TidelexSingleInstance_v1" in iss
+        assert "CheckForMutexes" in iss
         assert "DataDir := ExpandConstant('{localappdata}\\Tidelex')" in iss
         assert "MB_DEFBUTTON2" in iss
         assert (root / "scripts" / "installer" / "ChineseSimplified.isl").is_file()
@@ -295,11 +296,16 @@ class TestTidelexRename:
 class TestAuditFixes:
     def test_custom_ca_file_setting_persists(self, tmp_path, monkeypatch):
         from tests.test_features import _client
+        ca = tmp_path / "ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", encoding="utf-8")
         c = _client(tmp_path, monkeypatch)
         with c:
-            r = c.post("/api/settings", json={"values": {"custom_ca_file": "C:/certs/ca.pem"}})
+            r = c.post("/api/settings", json={"values": {"custom_ca_file": str(ca)}})
             assert r.status_code == 200
-            assert r.json()["custom_ca_file"] == "C:/certs/ca.pem"
+            assert r.json()["custom_ca_file"] == str(ca.resolve())
+            # UNC / 不存在路径被拒绝
+            bad = c.post("/api/settings", json={"values": {"custom_ca_file": "\\\\host\\share\\ca.pem"}})
+            assert bad.status_code == 400
 
     def test_sapi_voice_resolution_ignores_edge_voice_id(self, monkeypatch):
         from app.core.speech import tts

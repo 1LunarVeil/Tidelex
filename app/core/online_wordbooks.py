@@ -114,12 +114,6 @@ def installed_ids() -> set[str]:
     return {w["id"] for w in vocab.list_wordbooks()}
 
 
-def is_installed(item: CatalogItem) -> bool:
-    """词本是否已经在本机存在（在线下载、ECDICT 构建或用户导入任一来源）。"""
-    installed = installed_ids()
-    return item.canonical_id in installed or item.id in installed
-
-
 def catalog_local_ids() -> set[str]:
     """在线目录占用的本地词本 id（避免用户导入与目录词本撞 id）。"""
     return {item.canonical_id for item in CATALOG}

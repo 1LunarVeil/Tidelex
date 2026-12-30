@@ -80,11 +80,17 @@ export default function PlayButton({
         <button
           className="btn sm"
           title={err || `朗读（${playing ? '点击停止' : '点击播放'}）`}
+          aria-label={err || `朗读（${playing ? '点击停止' : '点击播放'}）`}
           onClick={play}
           style={{ minWidth: 34, borderColor: err ? 'var(--bad-line)' : undefined }}
         >
           {playing ? '⏹' : '🔊'}
         </button>
+        {err && (
+          <span role="status" className="note" style={{ color: 'var(--bad)', marginLeft: 4 }}>
+            {err}
+          </span>
+        )}
       </>
     )
   }

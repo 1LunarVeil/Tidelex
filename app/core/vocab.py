@@ -18,6 +18,10 @@ from . import config, db, grading
 WORD_RE = re.compile(r"^[a-zA-Z][a-zA-Z'\- ]*$")
 
 
+class LoadCancelled(RuntimeError):
+    """词本入库过程中收到取消请求。"""
+
+
 def sw(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (text or "").lower())
 
@@ -48,6 +52,13 @@ def delete_wordbook(wordbook_id: str) -> dict:
     if not wb:
         raise KeyError("词本不存在")
     with db.get_db() as conn:
+        # 删除该词本的卡片与作答记录，避免孤儿卡污染统计或重导后进度错乱
+        conn.execute(
+            """DELETE FROM reviews WHERE card_id IN (
+                   SELECT id FROM cards WHERE wordbook_id = ?)""",
+            (wordbook_id,),
+        )
+        conn.execute("DELETE FROM cards WHERE wordbook_id = ?", (wordbook_id,))
         conn.execute("DELETE FROM wordbooks WHERE id = ?", (wordbook_id,))
     # ECDICT 构建模板保留在磁盘上，方便用户以后重新构建/导入；在线与用户导入的副本删除
     if wb.get("kind") != "builtin":
@@ -69,19 +80,113 @@ def delete_wordbook(wordbook_id: str) -> dict:
     return {"deleted": wordbook_id, "active_wordbook": db.get_setting("active_wordbook", "")}
 
 
-def load_wordbook(payload: dict, overwrite: bool = True) -> dict:
+def _normalize_trans(value) -> list[str]:
+    """释义归一化为字符串列表：接受字符串/列表/None，拒绝其它类型。"""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if isinstance(value, (list, tuple)):
+        out = []
+        for item in value:
+            if isinstance(item, (str, int, float)):
+                text = str(item).strip()
+                if text:
+                    out.append(text[:500])
+        return out[:8]
+    raise ValueError("释义格式不正确：trans 必须是字符串或字符串数组")
+
+
+def _normalize_pos(value, trans: list[str]) -> list[str]:
+    if value is None:
+        return grading.detect_pos_from_trans(trans)
+    if isinstance(value, str):
+        return [value.strip()[:20]] if value.strip() else grading.detect_pos_from_trans(trans)
+    if isinstance(value, (list, tuple)):
+        return [str(x).strip()[:20] for x in value if str(x).strip()][:12]
+    return grading.detect_pos_from_trans(trans)
+
+
+def _normalize_entry(e: dict, idx: int) -> dict | None:
+    """逐字段校验词条；缺 headword 或 headword 不含 a-z 时返回 None（跳过）。"""
+    if not isinstance(e, dict):
+        raise ValueError(f"第 {idx + 1} 个词条格式不正确")
+    head = e.get("headword")
+    if not isinstance(head, str):
+        raise ValueError(f"第 {idx + 1} 个词条缺少字符串 headword")
+    head = head.strip()[:80]
+    if not head:
+        return None
+    if not re.search(r"[a-zA-Z]", head):
+        return None
+    trans = _normalize_trans(e.get("trans"))
+    pos = _normalize_pos(e.get("pos"), trans)
+    freq = e.get("freq_rank")
+    if freq is not None:
+        try:
+            freq = int(freq)
+        except (TypeError, ValueError):
+            freq = None
+    ipa_uk = e.get("ipa_uk")
+    ipa_us = e.get("ipa_us")
+    exchange = e.get("exchange")
+    tag = e.get("tag")
+    return {
+        "headword": head,
+        "trans": trans,
+        "pos": pos,
+        "ipa_uk": str(ipa_uk)[:80] if isinstance(ipa_uk, str) and ipa_uk else None,
+        "ipa_us": str(ipa_us)[:80] if isinstance(ipa_us, str) and ipa_us else None,
+        "exchange": str(exchange)[:300] if isinstance(exchange, str) and exchange else None,
+        "freq_rank": freq,
+        "tag": str(tag)[:80] if isinstance(tag, str) else "",
+    }
+
+
+def load_wordbook(payload: dict, overwrite: bool = True, cancel=None) -> dict:
     """把一份词本 JSON 灌进数据库。
 
-    已存在的词会更新释义（用户自己的词表优先），不删除学习进度。
+    替换语义：词本成员严格等于本次 payload（重新导入/重载/重建不会残留旧词条）。
+    释义/音标/词形按词本隔离写入 wordbook_entries 覆盖列，不覆盖其他词本的同名词条。
+    已存在的词不删除学习进度（cards 按 wordbook_id+word_id 保留）。
+    批量写入使用 executemany；cancel（threading.Event）每批检查一次，取消时抛 LoadCancelled。
     """
     wb_id = payload["id"]
     entries = payload.get("entries") or []
+    if not isinstance(entries, list):
+        raise ValueError("entries 必须是词条数组")
     if not entries:
         raise ValueError("词本里没有词条")
 
+    normalized: list[dict] = []
+    seen_sw: set[str] = set()
+    skipped = 0
+    for idx, raw in enumerate(entries):
+        item = _normalize_entry(raw, idx)
+        if item is None:
+            skipped += 1
+            continue
+        key = sw(item["headword"])
+        if not key or key in seen_sw:
+            skipped += 1
+            continue
+        seen_sw.add(key)
+        normalized.append(item)
+    if not normalized:
+        raise ValueError("没有有效词条（headword 需包含英文字母）")
+
+    def check_cancel() -> None:
+        if cancel is not None and cancel.is_set():
+            raise LoadCancelled()
+
     now = db.utcnow()
     inserted = updated = 0
+    batch_size = 500
     with db.get_db() as conn:
+        sw_to_id = {
+            r["sw"]: int(r["id"]) for r in conn.execute("SELECT id, sw FROM words").fetchall()
+        }
         conn.execute(
             """INSERT INTO wordbooks(id, name, description, kind, word_count, created_at, source)
                VALUES (?, ?, ?, ?, 0, ?, ?)
@@ -100,69 +205,109 @@ def load_wordbook(payload: dict, overwrite: bool = True) -> dict:
             ),
         )
 
-        for idx, e in enumerate(entries):
-            head = (e.get("headword") or "").strip()
-            if not head:
-                continue
-            trans = e.get("trans") or []
-            pos = e.get("pos") or grading.detect_pos_from_trans(trans)
-            key = sw(head)
-            row = conn.execute("SELECT id FROM words WHERE sw = ?", (key,)).fetchone()
-            if row:
-                word_id = row["id"]
+        # 1) 新词批量插入；已有词按需补空字段（不覆盖其他词本的释义）
+        new_words: list[tuple] = []
+        update_words: list[tuple] = []
+        for e in normalized:
+            key = sw(e["headword"])
+            existing_id = sw_to_id.get(key)
+            if existing_id is not None:
                 if overwrite:
-                    conn.execute(
-                        """UPDATE words SET trans_json = ?, pos_json = ?,
-                               ipa_uk = COALESCE(NULLIF(?, ''), ipa_uk),
-                               ipa_us = COALESCE(NULLIF(?, ''), ipa_us),
-                               exchange = COALESCE(NULLIF(?, ''), exchange),
-                               freq_rank = COALESCE(?, freq_rank),
-                               tags = CASE WHEN ? != '' THEN ? ELSE tags END
-                           WHERE id = ?""",
-                        (
-                            json.dumps(trans, ensure_ascii=False),
-                            json.dumps(pos, ensure_ascii=False),
-                            e.get("ipa_uk") or "",
-                            e.get("ipa_us") or "",
-                            e.get("exchange") or "",
-                            e.get("freq_rank"),
-                            e.get("tag") or "",
-                            e.get("tag") or "",
-                            word_id,
-                        ),
-                    )
+                    update_words.append((
+                        e["ipa_uk"] or "", e["ipa_us"] or "", e["exchange"] or "",
+                        e["freq_rank"], e["tag"] or "", existing_id,
+                    ))
                     updated += 1
             else:
-                cur = conn.execute(
-                    """INSERT INTO words(headword, sw, ipa_uk, ipa_us, trans_json, pos_json,
-                                         exchange, freq_rank, tags, is_phrase)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        head, key,
-                        e.get("ipa_uk"), e.get("ipa_us"),
-                        json.dumps(trans, ensure_ascii=False),
-                        json.dumps(pos, ensure_ascii=False),
-                        e.get("exchange"),
-                        e.get("freq_rank"),
-                        e.get("tag", ""),
-                        1 if " " in head.strip() else 0,
-                    ),
-                )
-                word_id = int(cur.lastrowid)
+                new_words.append((
+                    e["headword"], key, e["ipa_uk"], e["ipa_us"],
+                    json.dumps(e["trans"], ensure_ascii=False),
+                    json.dumps(e["pos"], ensure_ascii=False),
+                    e["exchange"], e["freq_rank"], e["tag"] or "",
+                    1 if " " in e["headword"] else 0,
+                ))
                 inserted += 1
 
-            conn.execute(
-                """INSERT INTO wordbook_entries(wordbook_id, word_id, seq)
-                   VALUES (?, ?, ?) ON CONFLICT DO NOTHING""",
-                (wb_id, word_id, idx),
+        for start in range(0, len(update_words), batch_size):
+            check_cancel()
+            conn.executemany(
+                """UPDATE words SET
+                       ipa_uk = COALESCE(NULLIF(ipa_uk, ''), ?),
+                       ipa_us = COALESCE(NULLIF(ipa_us, ''), ?),
+                       exchange = COALESCE(NULLIF(exchange, ''), ?),
+                       freq_rank = COALESCE(freq_rank, ?),
+                       tags = CASE WHEN tags = '' THEN ? ELSE tags END
+                   WHERE id = ?""",
+                update_words[start:start + batch_size],
+            )
+        for start in range(0, len(new_words), batch_size):
+            check_cancel()
+            conn.executemany(
+                """INSERT INTO words(headword, sw, ipa_uk, ipa_us, trans_json, pos_json,
+                                     exchange, freq_rank, tags, is_phrase)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                new_words[start:start + batch_size],
             )
 
-        count = conn.execute(
-            "SELECT COUNT(*) AS n FROM wordbook_entries WHERE wordbook_id = ?", (wb_id,)
-        ).fetchone()["n"]
+        # 新插入的词需要拿回自增 id；再扫一次 sw 映射（比逐条 lastrowid 更省事且仍是固定 SQL）
+        if new_words:
+            sw_to_id = {
+                r["sw"]: int(r["id"]) for r in conn.execute("SELECT id, sw FROM words").fetchall()
+            }
+
+        keep_ids: set[int] = set()
+        entry_rows: list[tuple] = []
+        for idx, e in enumerate(normalized):
+            word_id = int(sw_to_id[sw(e["headword"])])
+            keep_ids.add(word_id)
+            entry_rows.append((
+                wb_id, word_id, idx,
+                json.dumps(e["trans"], ensure_ascii=False),
+                json.dumps(e["pos"], ensure_ascii=False),
+                e["ipa_uk"], e["ipa_us"], e["exchange"], e["tag"] or "",
+            ))
+
+        # 2) 替换语义：用 UPSERT 更新本次成员，再删掉本次不再存在的旧成员
+        # （保留旧成员的 sense_rank 等未在 payload 中的列，不整表重建）
+        for start in range(0, len(entry_rows), batch_size):
+            check_cancel()
+            conn.executemany(
+                """INSERT INTO wordbook_entries(wordbook_id, word_id, seq,
+                                                trans_json, pos_json, ipa_uk, ipa_us,
+                                                exchange, tags)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(wordbook_id, word_id) DO UPDATE SET
+                     seq = excluded.seq,
+                     trans_json = excluded.trans_json,
+                     pos_json = excluded.pos_json,
+                     ipa_uk = excluded.ipa_uk,
+                     ipa_us = excluded.ipa_us,
+                     exchange = excluded.exchange,
+                     tags = excluded.tags""",
+                entry_rows[start:start + batch_size],
+            )
+
+        old_ids = [
+            int(r["word_id"]) for r in conn.execute(
+                "SELECT word_id FROM wordbook_entries WHERE wordbook_id = ?", (wb_id,)
+            ).fetchall()
+        ]
+        removed = [(wb_id, wid) for wid in old_ids if wid not in keep_ids]
+        if removed:
+            check_cancel()
+            conn.executemany(
+                "DELETE FROM wordbook_entries WHERE wordbook_id = ? AND word_id = ?", removed
+            )
+            # 被移除的旧成员同时清理卡片（reviews 由外键级联删除），避免孤儿卡污染统计
+            conn.executemany(
+                "DELETE FROM cards WHERE wordbook_id = ? AND word_id = ?", removed
+            )
+
+        count = len(entry_rows)
         conn.execute("UPDATE wordbooks SET word_count = ? WHERE id = ?", (count, wb_id))
 
-    return {"id": wb_id, "inserted": inserted, "updated": updated, "total": count}
+    return {"id": wb_id, "inserted": inserted, "updated": updated,
+            "total": count, "skipped": skipped}
 
 
 # ---------- 导入：文本 / CSV / JSON ----------
@@ -228,30 +373,63 @@ def parse_csv_bytes(data: bytes) -> list[dict]:
     return out
 
 
+XLSX_MAX_TOTAL_BYTES = 200 * 1024 * 1024
+XLSX_MAX_ROWS = 50_000
+XLSX_MAX_ENTRIES = 20_000
+
+
+def _check_xlsx_zip(data: bytes) -> None:
+    """openpyxl 打开前检查压缩包规模，防 zip bomb / 超大工作表。"""
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            total = 0
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                total += max(0, int(info.file_size))
+                if info.file_size > XLSX_MAX_TOTAL_BYTES or total > XLSX_MAX_TOTAL_BYTES:
+                    raise ValueError("表格解压后体积过大，已拒绝导入")
+    except zipfile.BadZipFile as exc:
+        raise ValueError("表格文件损坏或不是有效的 xlsx") from exc
+
+
 def parse_xlsx_bytes(data: bytes) -> list[dict]:
     from openpyxl import load_workbook
 
+    _check_xlsx_zip(data)
     wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-    ws = wb.active
-    rows = list(ws.iter_rows(values_only=True))
-    wb.close()
-    if not rows:
-        return []
-    header = [str(c).strip().lower() if c is not None else "" for c in rows[0]]
-    has_header = any(h in {"word", "headword", "单词"} for h in header)
-    body = rows[1:] if has_header else rows
-    out = []
-    for r in body:
-        if not r or r[0] is None:
-            continue
-        head = str(r[0]).strip()
-        if not head or not WORD_RE.match(head):
-            continue
-        trans: list[str] = []
-        if len(r) > 1 and r[1] is not None:
-            trans = [t.strip() for t in re.split(r"[;；]", str(r[1])) if t.strip()]
-        out.append({"headword": head, "trans": trans})
-    return out
+    try:
+        ws = wb.active
+        out: list[dict] = []
+        first = True
+        has_header = False
+        row_count = 0
+        for row in ws.iter_rows(values_only=True):
+            row_count += 1
+            if row_count > XLSX_MAX_ROWS:
+                raise ValueError(f"表格超过 {XLSX_MAX_ROWS} 行上限，已拒绝导入")
+            if first:
+                header = [str(c).strip().lower() if c is not None else "" for c in row]
+                has_header = any(h in {"word", "headword", "单词"} for h in header)
+                first = False
+                if has_header:
+                    continue
+            if not row or row[0] is None:
+                continue
+            head = str(row[0]).strip()
+            if not head or not WORD_RE.match(head):
+                continue
+            trans: list[str] = []
+            if len(row) > 1 and row[1] is not None:
+                trans = [t.strip() for t in re.split(r"[;；]", str(row[1])) if t.strip()]
+            out.append({"headword": head, "trans": trans})
+            if len(out) > XLSX_MAX_ENTRIES:
+                raise ValueError(f"表格超过 {XLSX_MAX_ENTRIES} 个词条上限，已拒绝导入")
+        return out
+    finally:
+        wb.close()
 
 
 def detect_and_parse(filename: str, data: bytes) -> list[dict]:
@@ -259,32 +437,64 @@ def detect_and_parse(filename: str, data: bytes) -> list[dict]:
     if low.endswith((".json",)):
         payload = json.loads(data.decode("utf-8-sig", errors="replace"))
         if isinstance(payload, dict) and "entries" in payload:
-            return payload["entries"]
-        if isinstance(payload, list):
+            entries = payload["entries"]
+            if not isinstance(entries, list):
+                raise ValueError("entries 必须是词条数组")
+            if len(entries) > 20_000:
+                raise ValueError("词条数量超过 20000 上限，请拆分后导入")
             out = []
-            for item in payload:
+            for idx, item in enumerate(entries):
+                if not isinstance(item, dict):
+                    raise ValueError(f"第 {idx + 1} 个词条格式不正确")
+                head = item.get("headword")
+                if not isinstance(head, str) or not head.strip():
+                    raise ValueError(f"第 {idx + 1} 个词条缺少 headword")
+                trans = item.get("trans")
+                if isinstance(trans, str):
+                    trans = [trans]
+                if trans is not None and not isinstance(trans, list):
+                    raise ValueError(f"第 {idx + 1} 个词条的 trans 必须是数组")
+                out.append({**item, "headword": head.strip(), "trans": trans or []})
+            return out
+        if isinstance(payload, list):
+            if len(payload) > 20_000:
+                raise ValueError("词条数量超过 20000 上限，请拆分后导入")
+            out = []
+            for idx, item in enumerate(payload):
                 if isinstance(item, str):
                     out.extend(parse_text(item))
                 elif isinstance(item, dict):
                     head = item.get("headword") or item.get("name") or item.get("word")
-                    if not head:
+                    if head is None:
                         continue
+                    if not isinstance(head, str) or not head.strip():
+                        raise ValueError(f"第 {idx + 1} 个词条缺少字符串 headword")
                     trans = item.get("trans") or item.get("translations") or []
                     if isinstance(trans, str):
                         trans = [trans]
+                    if not isinstance(trans, list) or not all(isinstance(x, (str, int, float)) for x in trans):
+                        raise ValueError(f"第 {idx + 1} 个词条的 trans 必须是字符串数组")
                     out.append({
-                        "headword": head,
-                        "trans": trans,
+                        "headword": head.strip(),
+                        "trans": [str(x).strip() for x in trans if str(x).strip()][:8],
                         "ipa_uk": item.get("ipa_uk") or item.get("ukphone"),
                         "ipa_us": item.get("ipa_us") or item.get("usphone"),
                     })
+                elif item is not None:
+                    raise ValueError(f"第 {idx + 1} 个词条格式不正确")
+            if len(out) > 20_000:
+                raise ValueError("词条数量超过 20000 上限，请拆分后导入")
             return out
         raise ValueError("JSON 结构无法识别")
     if low.endswith(".xlsx") or low.endswith(".xlsm"):
         return parse_xlsx_bytes(data)
     if low.endswith(".csv"):
-        return parse_csv_bytes(data)
-    return parse_text(data.decode("utf-8-sig", errors="replace"))
+        entries = parse_csv_bytes(data)
+    else:
+        entries = parse_text(data.decode("utf-8-sig", errors="replace"))
+    if len(entries) > 20_000:
+        raise ValueError("词条数量超过 20000 上限，请拆分后导入")
+    return entries
 
 
 # ---------- 查询 ----------
@@ -296,43 +506,168 @@ def search_words(
     limit: int = 120,
     offset: int = 0,
 ) -> dict:
-    """查词。state: all | new | learning | due | wrong。"""
-    params: list = []
-    where = ["1=1"]
-    if wordbook_id:
-        where.append("e.wordbook_id = ?")
-        params.append(wordbook_id)
-    if query:
-        where.append("(w.headword LIKE ? OR w.trans_json LIKE ?)")
-        like = f"%{query}%"
-        params.extend([like, like])
-    if state == "new":
-        where.append("c.id IS NULL")
-    elif state == "due":
-        where.append("c.id IS NOT NULL AND c.due <= ?")
-        params.append(db.utcnow())
-    elif state == "learning":
-        where.append("c.id IS NOT NULL")
-    elif state == "wrong":
-        where.append("""(SELECT COUNT(*) FROM reviews r WHERE r.card_id = c.id AND r.rating = 1) > 0""")
+    """查词。state: all | new | learning | due | wrong。
 
-    base = f"""
-        FROM words w
-        { 'JOIN wordbook_entries e ON e.word_id = w.id' if wordbook_id else '' }
-        LEFT JOIN cards c ON c.word_id = w.id
-             { 'AND c.wordbook_id = e.wordbook_id' if wordbook_id else '' }
-        WHERE {' AND '.join(where)}
+    全部 SQL 为固定字面量；条件变化通过参数绑定（?）传入，不拼接任何外部输入。
     """
+    like = f"%{query}%" if query else ""
+    now = db.utcnow()
+    state = state if state in {"all", "new", "learning", "due", "wrong"} else "all"
     with db.get_db() as conn:
-        total = conn.execute(f"SELECT COUNT(DISTINCT w.id) AS n {base}", params).fetchone()["n"]
-        rows = conn.execute(
-            f"""SELECT DISTINCT w.*, c.id AS card_id, c.due, c.stability, c.reps,
-                       (SELECT COUNT(*) FROM reviews r WHERE r.card_id = c.id AND r.rating = 1) AS wrong_n
-                {base}
-                ORDER BY w.freq_rank IS NULL, w.freq_rank, w.headword
-                LIMIT ? OFFSET ?""",
-            params + [limit, offset],
-        ).fetchall()
+        if wordbook_id:
+            # 词本视图：使用 wordbook_entries 的覆盖列（各词本释义互不干扰）
+            if state == "new":
+                total = conn.execute(
+                    """SELECT COUNT(DISTINCT w.id) AS n FROM words w
+                       JOIN wordbook_entries e ON e.word_id = w.id
+                       LEFT JOIN cards c ON c.word_id = w.id AND c.wordbook_id = e.wordbook_id
+                       WHERE e.wordbook_id = ? AND c.id IS NULL
+                         AND (? = '' OR w.headword LIKE ? OR COALESCE(e.trans_json, w.trans_json) LIKE ?)""",
+                    (wordbook_id, query, like, like),
+                ).fetchone()["n"]
+                rows = conn.execute(
+                    """SELECT DISTINCT w.id, w.headword,
+                              COALESCE(e.trans_json, w.trans_json) AS trans_json,
+                              COALESCE(e.pos_json, w.pos_json) AS pos_json,
+                              COALESCE(NULLIF(e.ipa_uk, ''), w.ipa_uk) AS ipa_uk,
+                              COALESCE(NULLIF(e.ipa_us, ''), w.ipa_us) AS ipa_us,
+                              COALESCE(NULLIF(e.exchange, ''), w.exchange) AS exchange,
+                              w.freq_rank, c.id AS card_id, c.due, c.stability, c.reps,
+                              (SELECT COUNT(*) FROM reviews r WHERE r.card_id = c.id AND r.correct = 0) AS wrong_n
+                       FROM words w
+                       JOIN wordbook_entries e ON e.word_id = w.id
+                       LEFT JOIN cards c ON c.word_id = w.id AND c.wordbook_id = e.wordbook_id
+                       WHERE e.wordbook_id = ? AND c.id IS NULL
+                         AND (? = '' OR w.headword LIKE ? OR COALESCE(e.trans_json, w.trans_json) LIKE ?)
+                       ORDER BY w.freq_rank IS NULL, w.freq_rank, w.headword
+                       LIMIT ? OFFSET ?""",
+                    (wordbook_id, query, like, like, limit, offset),
+                ).fetchall()
+            elif state == "due":
+                total = conn.execute(
+                    """SELECT COUNT(DISTINCT w.id) AS n FROM words w
+                       JOIN wordbook_entries e ON e.word_id = w.id
+                       LEFT JOIN cards c ON c.word_id = w.id AND c.wordbook_id = e.wordbook_id
+                       WHERE e.wordbook_id = ? AND c.id IS NOT NULL AND c.due <= ?
+                         AND (? = '' OR w.headword LIKE ? OR COALESCE(e.trans_json, w.trans_json) LIKE ?)""",
+                    (wordbook_id, now, query, like, like),
+                ).fetchone()["n"]
+                rows = conn.execute(
+                    """SELECT DISTINCT w.id, w.headword,
+                              COALESCE(e.trans_json, w.trans_json) AS trans_json,
+                              COALESCE(e.pos_json, w.pos_json) AS pos_json,
+                              COALESCE(NULLIF(e.ipa_uk, ''), w.ipa_uk) AS ipa_uk,
+                              COALESCE(NULLIF(e.ipa_us, ''), w.ipa_us) AS ipa_us,
+                              COALESCE(NULLIF(e.exchange, ''), w.exchange) AS exchange,
+                              w.freq_rank, c.id AS card_id, c.due, c.stability, c.reps,
+                              (SELECT COUNT(*) FROM reviews r WHERE r.card_id = c.id AND r.correct = 0) AS wrong_n
+                       FROM words w
+                       JOIN wordbook_entries e ON e.word_id = w.id
+                       LEFT JOIN cards c ON c.word_id = w.id AND c.wordbook_id = e.wordbook_id
+                       WHERE e.wordbook_id = ? AND c.id IS NOT NULL AND c.due <= ?
+                         AND (? = '' OR w.headword LIKE ? OR COALESCE(e.trans_json, w.trans_json) LIKE ?)
+                       ORDER BY w.freq_rank IS NULL, w.freq_rank, w.headword
+                       LIMIT ? OFFSET ?""",
+                    (wordbook_id, now, query, like, like, limit, offset),
+                ).fetchall()
+            elif state == "learning":
+                total = conn.execute(
+                    """SELECT COUNT(DISTINCT w.id) AS n FROM words w
+                       JOIN wordbook_entries e ON e.word_id = w.id
+                       LEFT JOIN cards c ON c.word_id = w.id AND c.wordbook_id = e.wordbook_id
+                       WHERE e.wordbook_id = ? AND c.id IS NOT NULL
+                         AND (? = '' OR w.headword LIKE ? OR COALESCE(e.trans_json, w.trans_json) LIKE ?)""",
+                    (wordbook_id, query, like, like),
+                ).fetchone()["n"]
+                rows = conn.execute(
+                    """SELECT DISTINCT w.id, w.headword,
+                              COALESCE(e.trans_json, w.trans_json) AS trans_json,
+                              COALESCE(e.pos_json, w.pos_json) AS pos_json,
+                              COALESCE(NULLIF(e.ipa_uk, ''), w.ipa_uk) AS ipa_uk,
+                              COALESCE(NULLIF(e.ipa_us, ''), w.ipa_us) AS ipa_us,
+                              COALESCE(NULLIF(e.exchange, ''), w.exchange) AS exchange,
+                              w.freq_rank, c.id AS card_id, c.due, c.stability, c.reps,
+                              (SELECT COUNT(*) FROM reviews r WHERE r.card_id = c.id AND r.correct = 0) AS wrong_n
+                       FROM words w
+                       JOIN wordbook_entries e ON e.word_id = w.id
+                       LEFT JOIN cards c ON c.word_id = w.id AND c.wordbook_id = e.wordbook_id
+                       WHERE e.wordbook_id = ? AND c.id IS NOT NULL
+                         AND (? = '' OR w.headword LIKE ? OR COALESCE(e.trans_json, w.trans_json) LIKE ?)
+                       ORDER BY w.freq_rank IS NULL, w.freq_rank, w.headword
+                       LIMIT ? OFFSET ?""",
+                    (wordbook_id, query, like, like, limit, offset),
+                ).fetchall()
+            elif state == "wrong":
+                total = conn.execute(
+                    """SELECT COUNT(DISTINCT w.id) AS n FROM words w
+                       JOIN wordbook_entries e ON e.word_id = w.id
+                       LEFT JOIN cards c ON c.word_id = w.id AND c.wordbook_id = e.wordbook_id
+                       WHERE e.wordbook_id = ? AND c.id IS NOT NULL
+                         AND (SELECT COUNT(*) FROM reviews r WHERE r.card_id = c.id AND r.correct = 0) > 0
+                         AND (? = '' OR w.headword LIKE ? OR COALESCE(e.trans_json, w.trans_json) LIKE ?)""",
+                    (wordbook_id, query, like, like),
+                ).fetchone()["n"]
+                rows = conn.execute(
+                    """SELECT DISTINCT w.id, w.headword,
+                              COALESCE(e.trans_json, w.trans_json) AS trans_json,
+                              COALESCE(e.pos_json, w.pos_json) AS pos_json,
+                              COALESCE(NULLIF(e.ipa_uk, ''), w.ipa_uk) AS ipa_uk,
+                              COALESCE(NULLIF(e.ipa_us, ''), w.ipa_us) AS ipa_us,
+                              COALESCE(NULLIF(e.exchange, ''), w.exchange) AS exchange,
+                              w.freq_rank, c.id AS card_id, c.due, c.stability, c.reps,
+                              (SELECT COUNT(*) FROM reviews r WHERE r.card_id = c.id AND r.correct = 0) AS wrong_n
+                       FROM words w
+                       JOIN wordbook_entries e ON e.word_id = w.id
+                       LEFT JOIN cards c ON c.word_id = w.id AND c.wordbook_id = e.wordbook_id
+                       WHERE e.wordbook_id = ? AND c.id IS NOT NULL
+                         AND (SELECT COUNT(*) FROM reviews r WHERE r.card_id = c.id AND r.correct = 0) > 0
+                         AND (? = '' OR w.headword LIKE ? OR COALESCE(e.trans_json, w.trans_json) LIKE ?)
+                       ORDER BY w.freq_rank IS NULL, w.freq_rank, w.headword
+                       LIMIT ? OFFSET ?""",
+                    (wordbook_id, query, like, like, limit, offset),
+                ).fetchall()
+            else:
+                total = conn.execute(
+                    """SELECT COUNT(DISTINCT w.id) AS n FROM words w
+                       JOIN wordbook_entries e ON e.word_id = w.id
+                       WHERE e.wordbook_id = ?
+                         AND (? = '' OR w.headword LIKE ? OR COALESCE(e.trans_json, w.trans_json) LIKE ?)""",
+                    (wordbook_id, query, like, like),
+                ).fetchone()["n"]
+                rows = conn.execute(
+                    """SELECT DISTINCT w.id, w.headword,
+                              COALESCE(e.trans_json, w.trans_json) AS trans_json,
+                              COALESCE(e.pos_json, w.pos_json) AS pos_json,
+                              COALESCE(NULLIF(e.ipa_uk, ''), w.ipa_uk) AS ipa_uk,
+                              COALESCE(NULLIF(e.ipa_us, ''), w.ipa_us) AS ipa_us,
+                              COALESCE(NULLIF(e.exchange, ''), w.exchange) AS exchange,
+                              w.freq_rank, c.id AS card_id, c.due, c.stability, c.reps,
+                              (SELECT COUNT(*) FROM reviews r WHERE r.card_id = c.id AND r.correct = 0) AS wrong_n
+                       FROM words w
+                       JOIN wordbook_entries e ON e.word_id = w.id
+                       LEFT JOIN cards c ON c.word_id = w.id AND c.wordbook_id = e.wordbook_id
+                       WHERE e.wordbook_id = ?
+                         AND (? = '' OR w.headword LIKE ? OR COALESCE(e.trans_json, w.trans_json) LIKE ?)
+                       ORDER BY w.freq_rank IS NULL, w.freq_rank, w.headword
+                       LIMIT ? OFFSET ?""",
+                    (wordbook_id, query, like, like, limit, offset),
+                ).fetchall()
+        else:
+            # 全局查词（不限定词本）
+            total = conn.execute(
+                """SELECT COUNT(DISTINCT w.id) AS n FROM words w
+                   WHERE (? = '' OR w.headword LIKE ? OR w.trans_json LIKE ?)""",
+                (query, like, like),
+            ).fetchone()["n"]
+            rows = conn.execute(
+                """SELECT DISTINCT w.*, NULL AS card_id, NULL AS due, NULL AS stability,
+                          NULL AS reps, 0 AS wrong_n
+                   FROM words w
+                   WHERE (? = '' OR w.headword LIKE ? OR w.trans_json LIKE ?)
+                   ORDER BY w.freq_rank IS NULL, w.freq_rank, w.headword
+                   LIMIT ? OFFSET ?""",
+                (query, like, like, limit, offset),
+            ).fetchall()
     return {"total": total, "items": [_word_row_to_dict(r) for r in rows]}
 
 
@@ -355,9 +690,33 @@ def _word_row_to_dict(r) -> dict:
     }
 
 
-def get_word(word_id: int) -> dict | None:
+def get_word(word_id: int, wordbook_id: str | None = None) -> dict | None:
+    """查词条详情；传入 wordbook_id 时优先返回该词本的释义/音标覆盖。"""
     with db.get_db() as conn:
-        r = conn.execute("SELECT * FROM words WHERE id = ?", (word_id,)).fetchone()
+        if wordbook_id:
+            r = conn.execute(
+                """SELECT w.id, w.headword,
+                          COALESCE(e.trans_json, w.trans_json) AS trans_json,
+                          COALESCE(e.pos_json, w.pos_json) AS pos_json,
+                          COALESCE(NULLIF(e.ipa_uk, ''), w.ipa_uk) AS ipa_uk,
+                          COALESCE(NULLIF(e.ipa_us, ''), w.ipa_us) AS ipa_us,
+                          COALESCE(NULLIF(e.exchange, ''), w.exchange) AS exchange,
+                          w.freq_rank, w.def_en, w.tags,
+                          (SELECT c.id FROM cards c WHERE c.wordbook_id = e.wordbook_id
+                           AND c.word_id = e.word_id) AS card_id,
+                          (SELECT c.due FROM cards c WHERE c.wordbook_id = e.wordbook_id
+                           AND c.word_id = e.word_id) AS due,
+                          (SELECT c.stability FROM cards c WHERE c.wordbook_id = e.wordbook_id
+                           AND c.word_id = e.word_id) AS stability,
+                          (SELECT c.reps FROM cards c WHERE c.wordbook_id = e.wordbook_id
+                           AND c.word_id = e.word_id) AS reps
+                   FROM wordbook_entries e
+                   JOIN words w ON w.id = e.word_id
+                   WHERE e.word_id = ? AND e.wordbook_id = ?""",
+                (word_id, wordbook_id),
+            ).fetchone()
+        else:
+            r = conn.execute("SELECT * FROM words WHERE id = ?", (word_id,)).fetchone()
         if not r:
             return None
         rel = conn.execute(
@@ -371,19 +730,36 @@ def get_word(word_id: int) -> dict | None:
     return d
 
 
-def lookup(query: str, limit: int = 20) -> list[dict]:
-    """全局查词（不限词本），用于侧边查词框。"""
+def lookup(query: str, limit: int = 20, wordbook_id: str | None = None) -> list[dict]:
+    """查词；传入 wordbook_id 时优先返回该词本的释义覆盖。"""
     q = (query or "").strip()
     if not q:
         return []
     key = sw(q)
     with db.get_db() as conn:
-        rows = conn.execute(
-            """SELECT * FROM words
-               WHERE sw = ? OR headword LIKE ? OR sw LIKE ?
-               ORDER BY (sw = ?) DESC, freq_rank IS NULL, freq_rank LIMIT ?""",
-            (key, f"{q}%", f"{key}%", key, limit),
-        ).fetchall()
+        if wordbook_id:
+            rows = conn.execute(
+                """SELECT w.id, w.headword,
+                          COALESCE(e.trans_json, w.trans_json) AS trans_json,
+                          COALESCE(e.pos_json, w.pos_json) AS pos_json,
+                          COALESCE(NULLIF(e.ipa_uk, ''), w.ipa_uk) AS ipa_uk,
+                          COALESCE(NULLIF(e.ipa_us, ''), w.ipa_us) AS ipa_us,
+                          COALESCE(NULLIF(e.exchange, ''), w.exchange) AS exchange,
+                          w.freq_rank, NULL AS card_id, NULL AS due, NULL AS stability,
+                          NULL AS reps, 0 AS wrong_n
+                   FROM wordbook_entries e JOIN words w ON w.id = e.word_id
+                   WHERE e.wordbook_id = ?
+                     AND (w.sw = ? OR w.headword LIKE ? OR w.sw LIKE ?)
+                   ORDER BY (w.sw = ?) DESC, w.freq_rank IS NULL, w.freq_rank LIMIT ?""",
+                (wordbook_id, key, f"{q}%", f"{key}%", key, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT * FROM words
+                   WHERE sw = ? OR headword LIKE ? OR sw LIKE ?
+                   ORDER BY (sw = ?) DESC, freq_rank IS NULL, freq_rank LIMIT ?""",
+                (key, f"{q}%", f"{key}%", key, limit),
+            ).fetchall()
     return [_word_row_to_dict(r) for r in rows]
 
 
@@ -393,7 +769,15 @@ def export_wordbook_payload(wordbook_id: str) -> dict:
         raise KeyError("词本不存在")
     with db.get_db() as conn:
         rows = conn.execute(
-            """SELECT w.* FROM wordbook_entries e JOIN words w ON w.id = e.word_id
+            """SELECT w.headword,
+                      COALESCE(e.trans_json, w.trans_json) AS trans_json,
+                      COALESCE(e.pos_json, w.pos_json) AS pos_json,
+                      COALESCE(NULLIF(e.ipa_uk, ''), w.ipa_uk) AS ipa_uk,
+                      COALESCE(NULLIF(e.ipa_us, ''), w.ipa_us) AS ipa_us,
+                      COALESCE(NULLIF(e.exchange, ''), w.exchange) AS exchange,
+                      w.freq_rank,
+                      COALESCE(e.tags, w.tags) AS tags
+               FROM wordbook_entries e JOIN words w ON w.id = e.word_id
                WHERE e.wordbook_id = ? ORDER BY e.seq""",
             (wordbook_id,),
         ).fetchall()
@@ -476,6 +860,6 @@ def reserved_builtin_ids() -> set[str]:
         except (OSError, json.JSONDecodeError):
             out.add(p.stem)
             continue
-        if payload.get("kind") != "online":
+        if payload.get("kind") == "builtin":
             out.add(str(payload.get("id") or p.stem))
     return out

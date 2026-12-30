@@ -9,19 +9,18 @@
 |---|---|---|
 | FastAPI | HTTP API 框架 | MIT |
 | Starlette | ASGI 工具集 | BSD-3-Clause |
-| Uvicorn | ASGI 服务器（含 httptools / websockets / watchfiles / PyYAML） | BSD-3-Clause（httptools MIT、websockets BSD-3-Clause、watchfiles MIT、PyYAML MIT） |
+| Uvicorn | ASGI 服务器（含 httptools / websockets） | BSD-3-Clause（httptools MIT、websockets BSD-3-Clause） |
 | pydantic / pydantic-core / annotated-types / typing-inspection | 数据校验 | MIT |
 | annotated-doc | FastAPI 依赖 | MIT |
 | anyio / idna / typing_extensions | 异步与类型兼容依赖 | MIT / BSD-3-Clause / PSF-2.0 |
 | opentelemetry-api | FastAPI 追踪接口依赖 | Apache-2.0 |
-| click / h11 / colorama | Uvicorn 依赖 | BSD-3-Clause / MIT / BSD-3-Clause |
+| click | Uvicorn 依赖 | BSD-3-Clause |
 | python-multipart | 表单与上传解析 | Apache-2.0 |
 | pywebview | 原生桌面窗口（WebView2 / EdgeChromium） | BSD-3-Clause |
 | pythonnet / clr-loader / cffi / pycparser | pywebview 在 Windows 上的 .NET 互操作 | MIT / MIT / MIT-0 / BSD-3-Clause |
 | proxy_tools / bottle | pywebview 内置轻量 HTTP 服务依赖 | MIT |
 | fsrs (py-fsrs) | 间隔重复调度 | MIT |
 | openpyxl / et-xmlfile | 读取 xlsx 词表 | MIT |
-| httpx / httpcore / certifi | 测试客户端依赖（不进入 exe） | BSD-3-Clause / BSD-3-Clause / MPL-2.0 |
 
 ## 构建与开发工具
 
@@ -35,6 +34,7 @@
 | Inno Setup | 构建期生成 Windows 安装器（不随源码分发） | Inno Setup License（允许免费分发安装器产物） |
 | Inno Setup ChineseSimplified 翻译 | 安装器简体中文界面 | 随 Inno Setup 翻译项目分发，见 `scripts/installer/ChineseSimplified.isl` 文件头 |
 | pytest / pluggy / iniconfig / Pygments | 测试工具（不进入 exe） | MIT / MIT / MIT / BSD-2-Clause |
+| httpx / httpcore | 测试客户端依赖（不进入 exe） | BSD-3-Clause |
 
 ### 前端（打包进 web/dist）
 

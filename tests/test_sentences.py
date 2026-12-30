@@ -116,8 +116,6 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "WORDBOOK_DIR", tmp_path / "wordbooks")
     monkeypatch.setattr(config, "TTS_DIR", tmp_path / "tts")
-    monkeypatch.setattr(config, "RECORD_DIR", tmp_path / "recordings")
-    monkeypatch.setattr(config, "MODEL_DIR", tmp_path / "models")
     monkeypatch.setattr(config, "SCHEMA_PATH", schema)
     monkeypatch.setattr(dbmod.config, "DB_PATH", db_file)
     monkeypatch.setattr(dbmod.config, "SCHEMA_PATH", schema)

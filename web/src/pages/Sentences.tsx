@@ -11,6 +11,7 @@ interface Props {
 /** 句级批改在翻译批改基础上多了练习历史。 */
 type SentenceGrade = TranslationGrade & {
   history?: { score: number; at: string }[]
+  practice_count?: number
 }
 
 type Tab = 'practice' | 'library' | 'import'
@@ -138,15 +139,19 @@ function PracticeTab({
   const [elapsed, setElapsed] = useState(0)
   const startedAt = useRef(Date.now())
   const areaRef = useRef<HTMLTextAreaElement>(null)
+  const reqSeq = useRef(0)
 
   const load = useCallback(async () => {
     setLoading(true)
     try {
       const r = await api.pickSentences(5)
+      reqSeq.current += 1
       setQueue(r.items)
       setIndex(0)
       setAnswer('')
       setResult(null)
+      // 新一组默认英译中，避免方向状态跨组残留
+      setDirection('en2zh')
       startedAt.current = Date.now()
     } catch (e) {
       onErr(e instanceof Error ? e.message : '取句失败')
@@ -180,14 +185,17 @@ function PracticeTab({
     if (!item?.id || !answer.trim() || busy) return
     setBusy(true)
     onErr('')
+    const seq = ++reqSeq.current
     try {
       const r = await api.gradeSentence({
         sentence_id: item.id,
         direction,
         answer: answer.trim(),
       })
+      if (seq !== reqSeq.current) return
       setResult(r)
     } catch (e) {
+      if (seq !== reqSeq.current) return
       onErr(e instanceof Error ? e.message : '批改失败')
     } finally {
       setBusy(false)
@@ -195,14 +203,19 @@ function PracticeTab({
   }
 
   const next = () => {
+    if (busy) return
+    reqSeq.current += 1
     if (index + 1 >= queue.length) {
       onDone(`这组 ${queue.length} 句练完了。`)
       load()
       return
     }
+    const nextItem = queue[index + 1]
     setIndex((i) => i + 1)
     setAnswer('')
     setResult(null)
+    // 下一句没有译文时强制回到英译中，避免题干空白
+    if (!nextItem?.zh) setDirection('en2zh')
     startedAt.current = Date.now()
     setTimeout(() => areaRef.current?.focus(), 30)
   }
@@ -258,6 +271,7 @@ function PracticeTab({
           <button
             className={`chip ${direction === 'en2zh' ? 'on' : ''}`}
             style={{ flex: 1, borderRadius: 8 }}
+            disabled={busy}
             onClick={() => {
               setDirection('en2zh')
               setResult(null)
@@ -268,7 +282,7 @@ function PracticeTab({
           <button
             className={`chip ${direction === 'zh2en' ? 'on' : ''}`}
             style={{ flex: 1, borderRadius: 8 }}
-            disabled={!canZh2en}
+            disabled={!canZh2en || busy}
             onClick={() => {
               setDirection('zh2en')
               setResult(null)
@@ -329,7 +343,7 @@ function PracticeTab({
             >
               {busy ? <><span className="spin" />批改中 {elapsed > 0 ? `· ${elapsed}s` : ''}</> : '提交批改'}
             </button>
-            <button className="btn" style={{ flex: 1 }} onClick={next}>跳过</button>
+            <button className="btn" style={{ flex: 1 }} disabled={busy} onClick={next}>跳过</button>
           </div>
         )}
 
@@ -359,10 +373,12 @@ function PracticeTab({
                 重写
               </button>
             </div>
-            {result.history && result.history.length > 1 && (
+            {result.history && (result.practice_count ?? result.history.length) > 0 && (
               <div className="note" style={{ marginTop: 10 }}>
-                这句练过 {result.history.length} 次，历史分数：
-                {result.history.map((h) => Math.round(h.score)).join(' → ')}
+                这句练过 {result.practice_count ?? result.history.length} 次
+                {result.history.length > 1 && (
+                  <>，最近分数：{result.history.map((h) => Math.round(h.score)).join(' → ')}</>
+                )}
               </div>
             )}
           </div>
@@ -492,18 +508,22 @@ function LibraryTab({
     }
   }
 
+  const listSeq = useRef(0)
   const load = useCallback(async () => {
+    const seq = ++listSeq.current
     setLoading(true)
     try {
       const r = await api.sentences({
         source, level, state, order, limit: 60, with_vocab: true,
       })
+      if (seq !== listSeq.current) return
       setItems(r.items)
       setTotal(r.total)
     } catch (e) {
+      if (seq !== listSeq.current) return
       setErr(e instanceof Error ? e.message : '加载失败')
     } finally {
-      setLoading(false)
+      if (seq === listSeq.current) setLoading(false)
     }
   }, [source, level, state, order, setErr])
 

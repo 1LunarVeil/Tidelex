@@ -44,6 +44,8 @@ export default function TranslatePage({ voice, onContext }: Props) {
   const [explainEngine, setExplainEngine] = useState('')
   const [explainBusy, setExplainBusy] = useState(false)
   const [elapsed, setElapsed] = useState(0)
+  const gradeSeq = useRef(0)
+  const explainSeq = useRef(0)
   const onContextRef = useRef(onContext)
   onContextRef.current = onContext
 
@@ -60,12 +62,18 @@ export default function TranslatePage({ voice, onContext }: Props) {
     return () => clearInterval(t)
   }, [busy])
 
+  const invalidateInFlight = () => {
+    gradeSeq.current += 1
+    explainSeq.current += 1
+  }
+
   const grade = async () => {
-    if (!source.trim() || !answer.trim()) return
+    if (!source.trim() || !answer.trim() || busy) return
     setBusy(true)
     setError('')
     setMsg('')
     setExplain('')
+    const seq = ++gradeSeq.current
     try {
       const r = await api.gradeTranslation({
         source: source.trim(),
@@ -73,8 +81,10 @@ export default function TranslatePage({ voice, onContext }: Props) {
         direction: mode,
         reference: reference.trim() || undefined,
       })
+      if (seq !== gradeSeq.current) return
       setResult(r)
     } catch (e) {
+      if (seq !== gradeSeq.current) return
       setError(e instanceof Error ? e.message : '批改失败')
     } finally {
       setBusy(false)
@@ -82,15 +92,19 @@ export default function TranslatePage({ voice, onContext }: Props) {
   }
 
   const doExplain = async () => {
+    if (!source.trim() || explainBusy) return
     setExplainBusy(true)
     setExplain('')
     setExplainEngine('')
     setError('')
+    const seq = ++explainSeq.current
     try {
       const r = await api.explainSentence(source.trim(), reference.trim())
+      if (seq !== explainSeq.current) return
       setExplain(r.text)
       setExplainEngine(r.engine)
     } catch (e) {
+      if (seq !== explainSeq.current) return
       setError(e instanceof Error ? e.message : '讲解失败')
     } finally {
       setExplainBusy(false)
@@ -98,6 +112,8 @@ export default function TranslatePage({ voice, onContext }: Props) {
   }
 
   const useSample = (i: number) => {
+    if (busy || explainBusy) return
+    invalidateInFlight()
     const s = SAMPLES[i]
     setSource(s.source)
     setReference(s.reference)
@@ -105,6 +121,7 @@ export default function TranslatePage({ voice, onContext }: Props) {
     setAnswer('')
     setResult(null)
     setExplain('')
+    setExplainEngine('')
     setError('')
     setMsg('')
   }
@@ -140,18 +157,22 @@ export default function TranslatePage({ voice, onContext }: Props) {
         <div className="card-title">选一句开始</div>
         <div className="chips">
           {SAMPLES.map((s, i) => (
-            <button key={i} className="chip" onClick={() => useSample(i)}>
+            <button key={i} className="chip" disabled={busy || explainBusy} onClick={() => useSample(i)}>
               {s.label}
             </button>
           ))}
           <button
             className="chip"
+            disabled={busy || explainBusy}
             onClick={() => {
+              if (busy || explainBusy) return
+              invalidateInFlight()
               setSource('')
               setReference('')
               setAnswer('')
               setResult(null)
               setExplain('')
+              setExplainEngine('')
             }}
           >
             自己输入
@@ -164,14 +185,26 @@ export default function TranslatePage({ voice, onContext }: Props) {
           <button
             className={`chip ${mode === 'en2zh' ? 'on' : ''}`}
             style={{ flex: 1, borderRadius: 8 }}
-            onClick={() => setMode('en2zh')}
+            disabled={busy || explainBusy}
+            onClick={() => {
+              if (busy || explainBusy) return
+              invalidateInFlight()
+              setMode('en2zh')
+              setResult(null)
+            }}
           >
             英译中
           </button>
           <button
             className={`chip ${mode === 'zh2en' ? 'on' : ''}`}
             style={{ flex: 1, borderRadius: 8 }}
-            onClick={() => setMode('zh2en')}
+            disabled={busy || explainBusy}
+            onClick={() => {
+              if (busy || explainBusy) return
+              invalidateInFlight()
+              setMode('zh2en')
+              setResult(null)
+            }}
           >
             中译英
           </button>
@@ -182,7 +215,12 @@ export default function TranslatePage({ voice, onContext }: Props) {
           <textarea
             rows={3}
             value={source}
-            onChange={(e) => setSource(e.target.value)}
+            onChange={(e) => {
+              setSource(e.target.value)
+              setResult(null)
+              setExplain('')
+            }}
+            disabled={busy || explainBusy}
             placeholder="粘贴一句长难句…"
           />
         </div>
@@ -199,6 +237,7 @@ export default function TranslatePage({ voice, onContext }: Props) {
             rows={4}
             value={answer}
             onChange={(e) => setAnswer(e.target.value)}
+            disabled={busy || explainBusy}
             placeholder={mode === 'en2zh' ? '写你的中文翻译…' : '写你的英文翻译…'}
           />
         </div>
@@ -209,6 +248,7 @@ export default function TranslatePage({ voice, onContext }: Props) {
             rows={2}
             value={reference}
             onChange={(e) => setReference(e.target.value)}
+            disabled={busy || explainBusy}
             placeholder="填写标准译文可提高批改参考价值"
           />
         </div>
@@ -217,7 +257,7 @@ export default function TranslatePage({ voice, onContext }: Props) {
           <button
             className="btn pri"
             style={{ flex: 2 }}
-            disabled={busy || !source.trim() || !answer.trim()}
+            disabled={busy || explainBusy || !source.trim() || !answer.trim()}
             onClick={grade}
           >
             {busy ? (
@@ -229,10 +269,10 @@ export default function TranslatePage({ voice, onContext }: Props) {
               '批改'
             )}
           </button>
-          <button className="btn" disabled={explainBusy || !source.trim()} onClick={doExplain}>
+          <button className="btn" disabled={busy || explainBusy || !source.trim()} onClick={doExplain}>
             {explainBusy ? <><span className="spin" />分析中</> : '讲结构'}
           </button>
-          <button className="btn" disabled={!source.trim()} onClick={addToSentenceLib}>
+          <button className="btn" disabled={busy || explainBusy || !source.trim()} onClick={addToSentenceLib}>
             存入句库
           </button>
         </div>

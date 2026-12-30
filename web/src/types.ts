@@ -41,18 +41,19 @@ export interface Queue {
   items: QueueItem[]
 }
 
-export interface Band {
+interface Band {
   key: string
   label: string
   count: number
 }
 
-export interface Projection {
+interface Projection {
   remaining: number
   new_per_day: number
-  days_to_first_pass: number
+  days_to_first_pass: number | null
   days_until_exam: number | null
   fits: boolean | null
+  paused?: boolean
 }
 
 export interface Today {
@@ -67,6 +68,11 @@ export interface Today {
   progress: number
   new_per_day: number
   review_per_day: number
+  today_new?: number
+  today_review?: number
+  new_used?: number
+  review_used?: number
+  pause_new?: boolean
   projection: Projection
   wordbook_exists?: boolean
 }
@@ -162,7 +168,7 @@ export interface TTSStatus {
   offline_ready?: boolean
 }
 
-export interface DailyPoint {
+interface DailyPoint {
   date: string
   reviews: number
   wrong: number
@@ -170,7 +176,7 @@ export interface DailyPoint {
   accuracy: number | null
 }
 
-export interface ModeStat {
+interface ModeStat {
   mode: string
   label: string
   count: number
@@ -178,7 +184,7 @@ export interface ModeStat {
   avg_seconds: number
 }
 
-export interface HardWord {
+interface HardWord {
   id: number
   headword: string
   trans: string[]
@@ -187,7 +193,7 @@ export interface HardWord {
   stability: number | null
 }
 
-export interface ExamTypeStat {
+interface ExamTypeStat {
   qtype: string
   sessions: number
   total: number
@@ -195,7 +201,7 @@ export interface ExamTypeStat {
   accuracy: number
 }
 
-export interface ExamRecord {
+interface ExamRecord {
   id: number
   exam_date: string
   paper: string
@@ -226,14 +232,22 @@ export interface Stats {
   daily: DailyPoint[]
   modes: ModeStat[]
   hardest: HardWord[]
-  error_tags: { tag: string; count: number }[]
+  error_tags: { tag: string; count: number; sessions?: number; share?: number; wrong_questions?: number; wrong_share?: number }[]
   exams: { by_type: ExamTypeStat[]; sessions: number; recent: ExamRecord[] }
-  translation: { total: number; avg_score: number | null; ai_count: number; rule_count: number; last_at: string }
+  translation: {
+    total: number
+    avg_score: number | null
+    avg_score_ai: number | null
+    avg_score_rule: number | null
+    ai_count: number
+    rule_count: number
+    last_at: string
+  }
   projection: Projection
   diagnosis: Diagnosis
 }
 
-export interface TranslationError {
+interface TranslationError {
   excerpt: string
   issue: string
   suggestion: string
@@ -309,13 +323,13 @@ export interface ActiveRole {
   model: string
 }
 
-export interface RoleDef {
+interface RoleDef {
   key: string
   label: string
   desc: string
 }
 
-export interface ProviderTemplate {
+interface ProviderTemplate {
   id: string
   label: string
   kind: string
@@ -422,7 +436,7 @@ export interface ChatMessage {
   needs_consent?: boolean
 }
 
-export interface PlanTask {
+interface PlanTask {
   key: string
   label: string
   count: number
@@ -446,13 +460,22 @@ export interface DailyPlan {
   streak: number
   accuracy: number | null
   reason: string
+  plan_new?: number
+  plan_review?: number
+  due_review_budget?: number
+  mistakes_budget?: number
+  mistake_count?: number
+  mistake_done_today?: number
+  review_label?: string
+  new_used?: number
+  review_used?: number
   source?: string
   mistakes?: { wrong_words: number; weak_words: number; low_sentences: number; top: { word_id: number; headword: string; lapses: number }[] }
   adjustments_today?: number
   max_adjust_per_day?: number
 }
 
-export interface PlanChange {
+interface PlanChange {
   key: string
   label: string
   before: string | number
@@ -478,7 +501,7 @@ export interface Adjustment {
   used_today?: number
 }
 
-export interface MistakeWord {
+interface MistakeWord {
   word_id: number
   headword: string
   trans: string[]
@@ -498,7 +521,7 @@ export interface MistakeSummary {
   words: MistakeWord[]
   weak: { word_id: number; headword: string; trans: string[]; stability: number | null; lapses: number; reps: number }[]
   sentences: { id: number; en: string; zh: string | null; source: string; level: string; practice_count: number; best_score: number | null; last_practiced: string | null }[]
-  missed_senses: { word_id: number | null; answer: string; verdict: string; at: string }[]
+  missed_senses: { word_id: number | null; headword?: string; answer: string; verdict: string; at: string }[]
   counts: { words: number; weak: number; sentences: number; missed_senses: number }
 }
 
@@ -510,6 +533,8 @@ export interface SystemStatus {
   active_wordbook: string
   active_exists: boolean
   tts: TTSStatus
+  key_store?: string
+  key_store_secure?: boolean
   ai: {
     active: Record<string, ActiveRole>
     budget: BudgetState

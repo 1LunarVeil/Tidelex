@@ -30,13 +30,14 @@ def backup_payload() -> dict:
             "wordbooks": [dict(r) for r in conn.execute(
                 "SELECT id, name, description, kind, word_count, created_at, source FROM wordbooks")],
             "wordbook_entries": [dict(r) for r in conn.execute(
-                "SELECT wordbook_id, word_id, seq, sense_rank FROM wordbook_entries")],
+                "SELECT wordbook_id, word_id, seq, sense_rank, trans_json, pos_json, "
+                "ipa_uk, ipa_us, exchange, tags FROM wordbook_entries")],
             "cards": [dict(r) for r in conn.execute(
                 "SELECT id, wordbook_id, word_id, state, step, stability, difficulty, due, "
                 "last_review, reps, lapses, suspended, created_at FROM cards")],
             "reviews": [dict(r) for r in conn.execute(
-                "SELECT id, card_id, rating, mode, correct, elapsed_ms, answer, reviewed_at "
-                "FROM reviews")],
+                "SELECT id, card_id, rating, mode, correct, elapsed_ms, answer, reviewed_at, "
+                "client_token FROM reviews")],
             "attempts": [dict(r) for r in conn.execute(
                 "SELECT id, review_id, kind, prompt, expected, answer, verdict, score, "
                 "feedback_json, created_at FROM attempts")],
@@ -58,7 +59,7 @@ def backup_payload() -> dict:
                 "mood, available_minutes, tags FROM feedback")],
             "plan_adjustments": [dict(r) for r in conn.execute(
                 "SELECT id, date, before_json, after_json, reason, engine, status, created_at, "
-                "decided_at, rolled_back_at FROM plan_adjustments")],
+                "decided_at, rolled_back_at, feedback_id FROM plan_adjustments")],
             "daily_plans": [dict(r) for r in conn.execute(
                 "SELECT date, plan_json, source, updated_at FROM daily_plans")],
             "ai_word_cards": [dict(r) for r in conn.execute(
@@ -176,11 +177,18 @@ def restore_payload(payload: dict) -> dict:
         rows = _rows(tables, "wordbook_entries")
         if rows:
             conn.executemany(
-                """INSERT INTO wordbook_entries(wordbook_id, word_id, seq, sense_rank)
-                   VALUES (:wordbook_id, :word_id, :seq, :sense_rank)""",
+                """INSERT INTO wordbook_entries(wordbook_id, word_id, seq, sense_rank,
+                                                trans_json, pos_json, ipa_uk, ipa_us,
+                                                exchange, tags)
+                   VALUES (:wordbook_id, :word_id, :seq, :sense_rank,
+                           :trans_json, :pos_json, :ipa_uk, :ipa_us,
+                           :exchange, :tags)""",
                 [{
                     "wordbook_id": _v(r, "wordbook_id"), "word_id": _v(r, "word_id"),
                     "seq": _v(r, "seq", 0), "sense_rank": _v(r, "sense_rank", 0),
+                    "trans_json": _v(r, "trans_json"), "pos_json": _v(r, "pos_json"),
+                    "ipa_uk": _v(r, "ipa_uk"), "ipa_us": _v(r, "ipa_us"),
+                    "exchange": _v(r, "exchange"), "tags": _v(r, "tags"),
                 } for r in rows],
             )
         counts["wordbook_entries"] = len(rows)
@@ -211,14 +219,15 @@ def restore_payload(payload: dict) -> dict:
         if rows:
             conn.executemany(
                 """INSERT INTO reviews(id, card_id, rating, mode, correct, elapsed_ms,
-                                       answer, reviewed_at)
+                                       answer, reviewed_at, client_token)
                    VALUES (:id, :card_id, :rating, :mode, :correct, :elapsed_ms,
-                           :answer, :reviewed_at)""",
+                           :answer, :reviewed_at, :client_token)""",
                 [{
                     "id": _v(r, "id"), "card_id": _v(r, "card_id"),
                     "rating": _v(r, "rating", 1), "mode": _v(r, "mode", "spell"),
                     "correct": _v(r, "correct", 1), "elapsed_ms": _v(r, "elapsed_ms", 0),
                     "answer": _v(r, "answer"), "reviewed_at": _v(r, "reviewed_at", ""),
+                    "client_token": _v(r, "client_token", ""),
                 } for r in rows],
             )
         counts["reviews"] = len(rows)
@@ -313,10 +322,17 @@ def restore_payload(payload: dict) -> dict:
             key = _v(r, "key", "")
             if not key or key == "schema_version" or key not in allowed_keys:
                 continue
-            value = str(_v(r, "value", ""))
+            raw_value = str(_v(r, "value", ""))
             # 恢复备份不能替用户预先同意“数据外发云端”，必须重新确认
             if key == "cloud_share_consent":
                 value = "0"
+            elif key == "custom_ca_file":
+                value = config.validate_ca_file(raw_value)
+            else:
+                try:
+                    value = config.normalize_setting_value(key, raw_value)
+                except ValueError:
+                    continue
             conn.execute(
                 "INSERT INTO settings(key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -348,9 +364,9 @@ def restore_payload(payload: dict) -> dict:
             conn.executemany(
                 """INSERT INTO plan_adjustments(id, date, before_json, after_json, reason,
                                                 engine, status, created_at, decided_at,
-                                                rolled_back_at)
+                                                rolled_back_at, feedback_id)
                    VALUES (:id, :date, :before_json, :after_json, :reason, :engine,
-                           :status, :created_at, :decided_at, :rolled_back_at)""",
+                           :status, :created_at, :decided_at, :rolled_back_at, :feedback_id)""",
                 [{
                     "id": _v(r, "id"), "date": _v(r, "date", ""),
                     "before_json": _v(r, "before_json", "{}"),
@@ -360,6 +376,7 @@ def restore_payload(payload: dict) -> dict:
                     "created_at": _v(r, "created_at", ""),
                     "decided_at": _v(r, "decided_at", ""),
                     "rolled_back_at": _v(r, "rolled_back_at", ""),
+                    "feedback_id": _v(r, "feedback_id"),
                 } for r in rows],
             )
         counts["plan_adjustments"] = len(rows)
@@ -431,7 +448,7 @@ def restore_payload(payload: dict) -> dict:
             name = _v(r, "name", "")
             if not name:
                 continue
-            new_base = str(_v(r, "base_url", "")).strip()
+            new_base = str(_v(r, "base_url", "")).strip().rstrip("/")
             new_kind = "cloud" if _v(r, "kind", "local") == "cloud" else "local"
             if not _valid_provider_base(new_base):
                 continue
@@ -440,7 +457,7 @@ def restore_payload(payload: dict) -> dict:
                 (name,),
             ).fetchone()
             if existing:
-                base_changed = (existing["base_url"] or "") != new_base
+                base_changed = (existing["base_url"] or "").rstrip("/") != new_base
                 kind_changed = (existing["kind"] or "local") != new_kind
                 had_key = bool(existing["api_key_enc"])
                 if base_changed or kind_changed:

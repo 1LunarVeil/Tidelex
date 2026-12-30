@@ -30,18 +30,24 @@ CREATE TABLE IF NOT EXISTS wordbooks (
     id            TEXT PRIMARY KEY,
     name          TEXT NOT NULL,
     description   TEXT NOT NULL DEFAULT '',
-    kind          TEXT NOT NULL DEFAULT 'builtin', -- builtin | imported
+    kind          TEXT NOT NULL DEFAULT 'builtin', -- builtin | online | imported
     word_count    INTEGER NOT NULL DEFAULT 0,
     created_at    TEXT NOT NULL,
     source        TEXT NOT NULL DEFAULT ''    -- ecdict | qwerty | user
 );
 
--- 词本成员
+-- 词本成员；释义/音标/词形可按词本覆盖（NULL 表示沿用 words 表）
 CREATE TABLE IF NOT EXISTS wordbook_entries (
     wordbook_id   TEXT NOT NULL REFERENCES wordbooks(id) ON DELETE CASCADE,
     word_id       INTEGER NOT NULL REFERENCES words(id) ON DELETE CASCADE,
     seq           INTEGER NOT NULL DEFAULT 0,  -- 词本内顺序（按词频/字母）
     sense_rank    INTEGER NOT NULL DEFAULT 0,  -- >0 表示常考义项序号
+    trans_json    TEXT,
+    pos_json      TEXT,
+    ipa_uk        TEXT,
+    ipa_us        TEXT,
+    exchange      TEXT,
+    tags          TEXT,
     PRIMARY KEY (wordbook_id, word_id)
 );
 CREATE INDEX IF NOT EXISTS idx_wbe_wordbook ON wordbook_entries(wordbook_id, seq);
@@ -65,18 +71,21 @@ CREATE TABLE IF NOT EXISTS cards (
 );
 CREATE INDEX IF NOT EXISTS idx_cards_due ON cards(wordbook_id, due) WHERE suspended = 0;
 
--- 每次评分
+-- 每次评分；client_token 用于客户端幂等去重（空串不参与唯一约束）
 CREATE TABLE IF NOT EXISTS reviews (
     id            INTEGER PRIMARY KEY,
     card_id       INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
     rating        INTEGER NOT NULL,           -- 1 Again 2 Hard 3 Good 4 Easy
-    mode          TEXT NOT NULL,              -- recognize | spell | recall
+    mode          TEXT NOT NULL,              -- recognize | spell | recall | dictation
     correct       INTEGER NOT NULL DEFAULT 1,
     elapsed_ms    INTEGER NOT NULL DEFAULT 0,
     answer        TEXT,
-    reviewed_at   TEXT NOT NULL
+    reviewed_at   TEXT NOT NULL,
+    client_token  TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_reviews_time ON reviews(reviewed_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_reviews_client_token
+    ON reviews(client_token) WHERE client_token <> '';
 
 -- 作答明细（拼写/回忆/翻译），供 AI 复盘
 CREATE TABLE IF NOT EXISTS attempts (
@@ -228,7 +237,8 @@ CREATE TABLE IF NOT EXISTS plan_adjustments (
     status        TEXT NOT NULL DEFAULT 'pending', -- pending | applied | rejected | rolled_back
     created_at    TEXT NOT NULL,
     decided_at    TEXT NOT NULL DEFAULT '',
-    rolled_back_at TEXT NOT NULL DEFAULT ''
+    rolled_back_at TEXT NOT NULL DEFAULT '',
+    feedback_id   INTEGER REFERENCES feedback(id) ON DELETE SET NULL
 );
 
 -- 每日学习计划快照（按天一条，调整生效时更新）
@@ -259,4 +269,3 @@ CREATE TABLE IF NOT EXISTS generated_items (
     model         TEXT NOT NULL DEFAULT '',
     created_at    TEXT NOT NULL
 );
-

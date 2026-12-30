@@ -59,7 +59,23 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     try {
       const data = await res.json()
       if (typeof data.detail === 'string') detail = data.detail
-      else if (Array.isArray(data.detail)) detail = data.detail[0]?.msg || detail
+      else if (Array.isArray(data.detail)) {
+        const first = data.detail[0]
+        if (first?.msg) {
+          const loc = Array.isArray(first.loc) ? first.loc[first.loc.length - 1] : ''
+          const msg = String(first.msg)
+          const zh = /greater than or equal/i.test(msg) ? '数值低于允许下限'
+            : /less than or equal/i.test(msg) ? '数值超过允许上限'
+            : /string should have at least/i.test(msg) ? '内容过短'
+            : /string should have at most/i.test(msg) ? '内容过长'
+            : /field required/i.test(msg) ? '缺少必填项'
+            : /not a valid/i.test(msg) ? '格式不正确'
+            : /should be a valid/i.test(msg) ? '格式不正确'
+            : /extra inputs/i.test(msg) ? '包含未识别字段'
+            : msg
+          detail = `输入不合法${loc ? `（${loc}）` : ''}：${zh}`
+        }
+      }
     } catch {
       /* 响应不是 JSON，用默认文案 */
     }
@@ -88,6 +104,7 @@ export const api = {
     answer: string
     elapsed_ms: number
     self_rating?: number
+    client_token?: string
   }) =>
     request<AnswerResult>('/answer', {
       method: 'POST',
@@ -137,9 +154,10 @@ export const api = {
     return request<{ total: number; items: Word[] }>(`/words?${qs}`)
   },
 
-  word: (id: number) => request<Word & { related: { headword: string }[] }>(`/words/${id}`),
-
-  lookup: (q: string) => request<{ items: Word[] }>(`/lookup?q=${encodeURIComponent(q)}`),
+  word: (id: number, wordbookId?: string) =>
+    request<Word & { related: { headword: string }[] }>(
+      `/words/${id}${wordbookId ? `?wordbook_id=${encodeURIComponent(wordbookId)}` : ''}`,
+    ),
 
   importText: (body: {
     id: string
@@ -173,19 +191,10 @@ export const api = {
     ),
 
   // 朗读
-  ttsUrl: (text: string, voice?: string, rate?: number) => {
-    const qs = new URLSearchParams({ text })
-    if (voice) qs.set('voice', voice)
-    if (rate !== undefined) qs.set('rate', String(rate))
-    return `${BASE}/tts?${qs}`
-  },
-
   voices: (force = false) =>
     request<{ presets: VoicePreset[]; sapi: string[]; status: TTSStatus }>(
       `/tts/voices${force ? '?force=true' : ''}`,
     ),
-
-  ttsStatus: () => request<TTSStatus>('/tts/status'),
 
   // 翻译与 AI
   gradeTranslation: (body: {
@@ -206,16 +215,10 @@ export const api = {
       body: JSON.stringify({ sentence, translation }),
     }),
 
-  wordDetail: (word: string, trans: string[], pos: string[]) =>
-    request<WordDetailAI>('/ai/word', {
-      method: 'POST',
-      body: JSON.stringify({ word, trans, pos }),
-    }),
-
-  wordCard: (wordId: number, force = false) =>
+  wordCard: (wordId: number, force = false, wordbookId?: string) =>
     request<WordDetailAI>('/ai/word-card', {
       method: 'POST',
-      body: JSON.stringify({ word_id: wordId, force }),
+      body: JSON.stringify({ word_id: wordId, force, wordbook_id: wordbookId }),
     }),
 
   hint: (body: {
@@ -244,12 +247,15 @@ export const api = {
       model?: string
     }>('/ai/quiz', { method: 'POST', body: JSON.stringify(body) }),
 
-  chat: (question: string, context?: Record<string, unknown>, allowCloud = false) =>
-    request<{ text: string; engine: string; model: string; degraded?: boolean; needs_consent?: boolean }>(
+  chat: (question: string, context?: Record<string, unknown>, consentToken = '') =>
+    request<{
+      text: string; engine: string; model: string; degraded?: boolean
+      needs_consent?: boolean; consent_token?: string
+    }>(
       '/ai/chat',
       {
         method: 'POST',
-        body: JSON.stringify({ question, context, allow_cloud: allowCloud }),
+        body: JSON.stringify({ question, context, consent_token: consentToken }),
       },
     ),
 
@@ -274,7 +280,7 @@ export const api = {
     connect_timeout: number
     read_timeout: number
     price_json: string
-  }) => request<{ ok: boolean }>('/providers', { method: 'POST', body: JSON.stringify(body) }),
+  }) => request<{ ok: boolean; key_cleared?: boolean }>('/providers', { method: 'POST', body: JSON.stringify(body) }),
 
   deleteProvider: (name: string) =>
     request<{ ok: boolean }>(`/providers/${encodeURIComponent(name)}`, { method: 'DELETE' }),
@@ -340,8 +346,8 @@ export const api = {
     request<{ ok: boolean; id: number; status: string }>(`/plan/adjustments/${id}/rollback`, { method: 'POST' }),
 
   // 错题本
-  mistakes: () => request<MistakeSummary>('/mistakes'),
-  mistakesQueue: (limit = 20) => request<Queue>(`/mistakes/queue?limit=${limit}`),
+  mistakes: (wordbookId?: string) =>
+    request<MistakeSummary>(`/mistakes${wordbookId ? `?wordbook_id=${encodeURIComponent(wordbookId)}` : ''}`),
 
   // 真题
   addExam: (body: {
@@ -441,6 +447,7 @@ export const api = {
     request<
       TranslationGrade & {
         history: { score: number; at: string }[]
+        practice_count?: number
         sentence: Sentence
       }
     >('/sentences/practice/grade', { method: 'POST', body: JSON.stringify(body) }),
